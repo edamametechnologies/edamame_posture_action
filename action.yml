@@ -2796,6 +2796,13 @@ runs:
       run: |
         set -euo pipefail
         cd
+        # This step also runs after a failure: when the job's setup never
+        # exported the posture command there is no daemon to ask, and the
+        # setup's own error is the one to read.
+        if [[ -z "${EDAMAME_POSTURE_CMD:-}" ]]; then
+          echo "No EDAMAME Posture command in this job (its setup did not complete): no trace to dump."
+          exit 0
+        fi
         # Canonical CI capture path for the FP replay corpus
         # (see edamame_core/docs/ai-security/14-corpora-and-replay.md). Dumps three artifacts the
         # operator-side `tools/ingest_ci_fp_corpus.sh` shaper consumes:
