@@ -21,6 +21,10 @@ README "Pinning" section.
   check until the daemon's list has been refreshed, for at most about 70
   seconds, which lengthens the teardown of jobs that use `auto_whitelist` by
   up to that time.
+- `dump_attack_pattern_trace`: the trace is now dumped when
+  `exit_on_attack_pattern_findings` (or `exit_on_vulnerability_findings`)
+  fails the job in the same invocation. Before, the failing gate skipped the
+  dump, and the trace artifact was empty in the one case it is needed for.
 
 ## [1.2.7] - 2026-12-05
 

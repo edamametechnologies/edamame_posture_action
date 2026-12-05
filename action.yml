@@ -2790,7 +2790,9 @@ runs:
 
     - name: Dump attack pattern debug trace if requested
       id: dump_attack_pattern_trace
-      if: ${{ inputs.dump_attack_pattern_trace == 'true' }}
+      # always(): the trace matters most when the findings gate above has
+      # just failed the job, which would otherwise skip this step.
+      if: ${{ inputs.dump_attack_pattern_trace == 'true' && always() }}
       run: |
         set -euo pipefail
         cd
