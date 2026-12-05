@@ -12,6 +12,16 @@ README "Pinning" section.
 
 ## [Unreleased]
 
+### Fixed
+
+- `auto_whitelist`: the teardown check now covers the last minute of a job's
+  traffic. The daemon refreshes its session list about once a minute, and a
+  connection opened shortly before the teardown was neither checked (an
+  enforcing run could pass with it) nor learned. The teardown repeats the
+  check until the daemon's list has been refreshed, for at most about 70
+  seconds, which lengthens the teardown of jobs that use `auto_whitelist` by
+  up to that time.
+
 ## [1.2.7] - 2026-12-05
 
 ### Changed

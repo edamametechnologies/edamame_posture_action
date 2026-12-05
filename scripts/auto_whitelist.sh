@@ -42,6 +42,8 @@ STATE="$WORK/auto_whitelist_state.json"
 VERDICT="$WORK/auto_whitelist_verdict.json"
 ADDED="$WORK/auto_whitelist_added.json"
 NON_CONFORMING="$WORK/auto_whitelist_non_conforming.json"
+CHECK_OUT="$WORK/auto_whitelist_check.json"
+CHECK_RC=0
 
 log() { printf '%s\n' "$*"; }
 notice() { printf '::notice::%s\n' "$*"; }
@@ -401,6 +403,40 @@ setup() {
 # teardown
 # ---------------------------------------------------------------------------
 
+# The daemon's session list is refreshed about once a minute, and the check
+# reads that list. A session opened in the minute before the check reaches it
+# only at the next refresh: checked earlier, it is neither reported nor
+# learned, so the last minute of a job's traffic could escape an enforcing
+# run. The check is repeated until its answer changes (a refresh landed after
+# this step began) or until a refresh period has passed without a change
+# (nothing new to take in). A refusal is not repeated.
+# Writes the last answer to CHECK_OUT and its exit status to CHECK_RC; runs in
+# the main shell so a failure is never lost in a command substitution.
+check_after_refresh() {
+  local since="$1" first current waited=0 rc=0
+  local period="${AW_REFRESH_WAIT_SECS:-70}" interval="${AW_REFRESH_POLL_SECS:-5}"
+  is_integer "$period" || period=70
+  { is_integer "$interval" && ((interval > 0)); } || interval=5
+  posture evaluate-custom-whitelists-from-file "$WHITELIST" --since "$since" --json > "$CHECK_OUT" 2>"$WORK/check_error.txt" || rc=$?
+  CHECK_RC=$rc
+  first=$(jq -c 'select(type == "object" and .success == true) | {evaluated, non_conforming}' "$CHECK_OUT" 2>/dev/null || true)
+  [[ -n "$first" ]] || return 0
+  while ((waited < period)); do
+    sleep "$interval"
+    waited=$((waited + interval))
+    rc=0
+    posture evaluate-custom-whitelists-from-file "$WHITELIST" --since "$since" --json > "$WORK/auto_whitelist_check_next.json" 2>"$WORK/check_error.txt" || rc=$?
+    mv -f "$WORK/auto_whitelist_check_next.json" "$CHECK_OUT"
+    CHECK_RC=$rc
+    current=$(jq -c 'select(type == "object" and .success == true) | {evaluated, non_conforming}' "$CHECK_OUT" 2>/dev/null || true)
+    if [[ "$current" != "$first" ]]; then
+      log "The daemon's session list changed after ${waited}s; checking that answer."
+      return 0
+    fi
+  done
+  log "The daemon's session list did not change within ${period}s; checking it as it stands."
+}
+
 teardown() {
   if [[ ! -f "$CONFIG" ]]; then
     log "No auto-whitelist setup ran in this job; nothing to check."
@@ -426,9 +462,12 @@ teardown() {
   first_run=$(jq -r '.first_run' "$CONFIG")
   local promote="${AW_PROMOTE:-false}"
 
-  # 1. Check this job's traffic against the whitelist it started from.
+  # 1. Check this job's traffic against the whitelist it started from, once
+  #    the daemon has taken in the last of it.
   local check rc=0
-  check=$(posture evaluate-custom-whitelists-from-file "$WHITELIST" --since "$since" --json 2>"$WORK/check_error.txt") || rc=$?
+  check_after_refresh "$since"
+  check=$(cat "$CHECK_OUT")
+  rc=$CHECK_RC
   if ! printf '%s' "$check" | jq -e 'type == "object" and has("success")' >/dev/null 2>&1; then
     cat "$WORK/check_error.txt" >&2 || true
     fail "auto_whitelist: the posture CLI did not check the traffic (exit $rc). This action needs edamame_posture >= 2.0.3 (evaluate-custom-whitelists-from-file)."

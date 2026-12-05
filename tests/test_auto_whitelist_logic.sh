@@ -109,7 +109,11 @@ case "$1" in
     ;;
   evaluate-custom-whitelists-from-file)
     cp "$2" "$d/evaluated_whitelist.json"
-    cat "$d/evaluate.json"
+    # evaluate_<n>.json answers the n-th call when present (a session list
+    # that changes between two checks), evaluate.json every other call.
+    n=$(( $(cat "$d/evaluate_count" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$d/evaluate_count"
+    if [[ -f "$d/evaluate_$n.json" ]]; then cat "$d/evaluate_$n.json"; else cat "$d/evaluate.json"; fi
     exit "$(cat "$d/evaluate_rc" 2>/dev/null || echo 0)"
     ;;
   augment-custom-whitelists-from-file)
@@ -179,6 +183,7 @@ new_case() {
     "AW_MAX_ITERATIONS=25"
     "AW_DISCONNECTED=false"
     "AW_PROMOTE=false"
+    "AW_REFRESH_WAIT_SECS=0"
     "GH_TOKEN=test"
   )
   : > "$CASE_DIR/github_env"
@@ -607,6 +612,66 @@ scenario_check_refused() {
   finish_case check_refused
 }
 
+evaluate_calls() { cat "$STUB_DIR/evaluate_count" 2>/dev/null || echo 0; }
+
+# The daemon refreshes its session list once a minute: a session of the last
+# minute before teardown is in the list only after the next refresh. The
+# check is repeated until the answer changes, so the late gist fetch is
+# reported.
+scenario_late_session_reaches_the_check() {
+  begin late_session_reaches_the_check
+  one_eligible 7 3
+  run_step setup
+  check "mode enforcing/stable" eq "$(jqf '.start_mode + "/" + .start_reason' auto_whitelist_config.json)" "enforcing/stable"
+  echo '{"success": true, "evaluated": 3, "conforming": 3, "non_conforming": []}' > "$STUB_DIR/evaluate_1.json"
+  gist_exception
+  run_step teardown AW_REFRESH_WAIT_SECS=10 AW_REFRESH_POLL_SECS=1
+  check "teardown records the violation" eq "$?" 0
+  check "the check ran again after the refresh" eq "$(evaluate_calls)" 2
+  check "violation verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" violation
+  check "the late gist fetch is reported" eq "$(jqf '[.non_conforming[].dst_domain] | index("gist.githubusercontent.com") != null' auto_whitelist_verdict.json)" true
+  check "the teardown says the list changed" file_has "$CASE_DIR/teardown.out" "session list changed after 1s"
+  run_step finalize
+  check "finalize fails the job" eq "$?" 1
+  finish_case late_session_reaches_the_check
+}
+
+# No refresh changes the answer within the period: it is checked as it stands.
+scenario_unchanged_list_checked_after_the_period() {
+  begin unchanged_list_checked_after_the_period
+  one_eligible 7 3
+  run_step setup
+  run_step teardown AW_REFRESH_WAIT_SECS=3 AW_REFRESH_POLL_SECS=1
+  check "teardown succeeds" eq "$?" 0
+  check "one check, then one per second of the period" eq "$(evaluate_calls)" 4
+  check "conforming verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" conforming
+  check "the teardown says the list did not change" file_has "$CASE_DIR/teardown.out" "did not change within 3s"
+  run_step finalize
+  check "finalize passes" eq "$?" 0
+  finish_case unchanged_list_checked_after_the_period
+}
+
+# A refusal is final: it is not repeated, and a refusal after a good answer
+# wins (nothing is certified).
+scenario_refusal_ends_the_wait() {
+  begin refusal_ends_the_wait
+  one_eligible 7 3
+  run_step setup
+  echo '{"success": false, "error": "capture is not running: no traffic was observed to check against the whitelist"}' > "$STUB_DIR/evaluate.json"
+  echo 2 > "$STUB_DIR/evaluate_rc"
+  run_step teardown AW_REFRESH_WAIT_SECS=10 AW_REFRESH_POLL_SECS=1
+  check "a refused first check is not repeated" eq "$(evaluate_calls)" 1
+  check "refused verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" refused
+  rm -f "$STUB_DIR/evaluate_count"
+  echo '{"success": true, "evaluated": 3, "conforming": 3, "non_conforming": []}' > "$STUB_DIR/evaluate_1.json"
+  new_state_dir=$(wd)
+  rm -f "$new_state_dir/auto_whitelist_verdict.json"
+  run_step teardown AW_REFRESH_WAIT_SECS=10 AW_REFRESH_POLL_SECS=1
+  check "a refusal after a good answer ends the wait" eq "$(evaluate_calls)" 2
+  check "and is the verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" refused
+  finish_case refusal_ends_the_wait
+}
+
 scenario_first_run_refused_uploads_nothing() {
   begin first_run_refused_uploads_nothing
   run_step setup
@@ -686,6 +751,9 @@ ALL_SCENARIOS=(
   corrupt_artifact
   daemon_refuses_load
   check_refused
+  late_session_reaches_the_check
+  unchanged_list_checked_after_the_period
+  refusal_ends_the_wait
   first_run_refused_uploads_nothing
   tampered_file
   old_posture_cli
