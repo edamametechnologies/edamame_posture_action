@@ -12,6 +12,27 @@ README "Pinning" section.
 
 ## [Unreleased]
 
+## [1.2.7] - 2026-12-05
+
+### Changed
+
+- `cancel_pipeline_script`: a custom script path now reaches the daemon. With
+  edamame_posture 2.3.4 the daemon runs the script only when it is a regular
+  file with a single name, owned by root or by the account that started the
+  daemon, and that no other account can write to; otherwise it uses its
+  built-in cancellation. On Linux and macOS the action refuses a path that is
+  a link or belongs to another account. Requires edamame_posture 2.3.4.
+- Windows runners: with the threat models published for edamame_posture
+  2.3.4, a Windows runner on physical hardware whose system volume's
+  encryption cannot be read (a Windows Server without the BitLocker feature)
+  reports the disk encryption check as unknown, which fails a policy that
+  requires disk encryption. Runners on virtual machines (GitHub's hosted
+  runners, cloud instances) still skip the check.
+
+### Security
+
+- Security improvements. Updating is recommended.
+
 ## [1.2.6] - 2026-11-10
 
 ### Fixed

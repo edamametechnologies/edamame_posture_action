@@ -58,7 +58,7 @@ inputs:
     required: false
     default: "false"
   cancel_pipeline_script:
-    description: "Path to custom cancellation script (default: /tmp/cancel_pipeline.sh). Script receives violation reason as first argument."
+    description: "Path to custom cancellation script (default: $HOME/cancel_pipeline.sh). Script receives violation reason as first argument. The daemon runs it only when it is a regular file with a single name, owned by root or by the account that started the daemon, and no other account can write to it."
     required: false
     default: ""
   disconnected_mode:
@@ -1051,6 +1051,15 @@ runs:
           fi
           
           echo "Creating cancellation script at: $CANCEL_SCRIPT_PATH"
+
+          # The daemon runs the script only when it is a regular file owned by
+          # root or by the account that started the daemon, which no other
+          # account can write to. A path that is a link or another account's
+          # file would be refused there: stop here instead.
+          if [[ "$RUNNER_OS" != "Windows" ]] && { [[ -L "$CANCEL_SCRIPT_PATH" ]] || { [[ -e "$CANCEL_SCRIPT_PATH" ]] && [[ ! -O "$CANCEL_SCRIPT_PATH" ]]; }; }; then
+            echo "::error::Cancellation script path $CANCEL_SCRIPT_PATH is a link or another account's file"
+            exit 1
+          fi
           
           # Capture CI environment variables now (before sudo)
           CAPTURED_GITHUB_ACTIONS="${GITHUB_ACTIONS:-}"
@@ -1067,12 +1076,90 @@ runs:
           # Write to $HOME which is accessible by current user (no sudo needed)
           # Note: Uses POSIX sh for portability, syncs after each log write
           # Log file includes run ID for non-ephemeral runners
-          printf '#!/bin/sh\n# EDAMAME Pipeline Cancellation Script\nGITHUB_ACTIONS="%s"\nGITHUB_RUN_ID="%s"\nGITHUB_REPOSITORY="%s"\nGITHUB_TOKEN="%s"\nGITLAB_CI="%s"\nCI_PROJECT_ID="%s"\nCI_PIPELINE_ID="%s"\nGITLAB_TOKEN="%s"\nCI_JOB_TOKEN="%s"\nif [ -n "$GITHUB_RUN_ID" ]; then\n  LOGFILE="$HOME/cancel_pipeline_${GITHUB_RUN_ID}.log"\nelif [ -n "$CI_PIPELINE_ID" ]; then\n  LOGFILE="$HOME/cancel_pipeline_${CI_PIPELINE_ID}.log"\nelse\n  LOGFILE="$HOME/cancel_pipeline.log"\nfi\nlog() { echo "$1" >> "$LOGFILE"; sync 2>/dev/null; echo "$1"; }\nlog ""\nlog "========================================"\nlog "EDAMAME Pipeline Cancellation Script"\nlog "Timestamp: $(date +%%Y-%%m-%%dT%%H:%%M:%%S)"\nlog "========================================"\nREASON="${1:-Policy violation detected}"\nlog "Reason: $REASON"\nlog "GITHUB_ACTIONS=$GITHUB_ACTIONS"\nlog "GITHUB_RUN_ID=$GITHUB_RUN_ID"\nlog "GITHUB_REPOSITORY=$GITHUB_REPOSITORY"\nlog "GITHUB_TOKEN length: ${#GITHUB_TOKEN}"\nlog "LOGFILE=$LOGFILE"\nif [ -n "$GITHUB_ACTIONS" ]; then\n  log "Detected GitHub Actions environment"\n  export GH_TOKEN="$GITHUB_TOKEN"\n  log "Executing: gh run cancel $GITHUB_RUN_ID --repo $GITHUB_REPOSITORY"\n  sync 2>/dev/null\n  if gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" >> "$LOGFILE" 2>&1; then\n    log "[OK] Pipeline cancellation command succeeded"\n  else\n    log "[ERROR] Pipeline cancellation command failed with exit code: $?"\n  fi\nelif [ -n "$GITLAB_CI" ]; then\n  log "Detected GitLab CI environment"\n  TOKEN="${GITLAB_TOKEN:-$CI_JOB_TOKEN}"\n  curl -s -X POST -H "PRIVATE-TOKEN: $TOKEN" "https://gitlab.com/api/v4/projects/${CI_PROJECT_ID}/pipelines/${CI_PIPELINE_ID}/cancel" >> "$LOGFILE" 2>&1\n  log "[OK] Pipeline cancellation command executed"\nelse\n  log "[ERROR] No CI environment detected"\n  exit 1\nfi\nlog "Script completed at: $(date +%%Y-%%m-%%dT%%H:%%M:%%S)"\nlog "========================================"\nsync 2>/dev/null\n' \
-            "$CAPTURED_GITHUB_ACTIONS" "$CAPTURED_GITHUB_RUN_ID" "$CAPTURED_GITHUB_REPOSITORY" "$CAPTURED_GITHUB_TOKEN" \
-            "$CAPTURED_GITLAB_CI" "$CAPTURED_CI_PROJECT_ID" "$CAPTURED_CI_PIPELINE_ID" "$CAPTURED_GITLAB_TOKEN" "$CAPTURED_CI_JOB_TOKEN" \
-            > "$CANCEL_SCRIPT_PATH"
-          
-          chmod 700 "$CANCEL_SCRIPT_PATH"
+          # It holds the job's token, so it is never written at its path:
+          # anything planted there (a FIFO, a link, another account's file)
+          # would receive it, and on Windows a reader that opened the file
+          # before its access list changed would keep reading. It is written
+          # in a new directory next to its path that only this account may
+          # enter (on Windows also SYSTEM and Administrators), then renamed to
+          # its path. A rename on the same file system keeps the file's owner,
+          # mode and access list, and replaces a FIFO or a link at the path
+          # without opening or following it.
+          write_cancel_script() {
+            printf '#!/bin/sh\n# EDAMAME Pipeline Cancellation Script\nGITHUB_ACTIONS="%s"\nGITHUB_RUN_ID="%s"\nGITHUB_REPOSITORY="%s"\nGITHUB_TOKEN="%s"\nGITLAB_CI="%s"\nCI_PROJECT_ID="%s"\nCI_PIPELINE_ID="%s"\nGITLAB_TOKEN="%s"\nCI_JOB_TOKEN="%s"\nif [ -n "$GITHUB_RUN_ID" ]; then\n  LOGFILE="$HOME/cancel_pipeline_${GITHUB_RUN_ID}.log"\nelif [ -n "$CI_PIPELINE_ID" ]; then\n  LOGFILE="$HOME/cancel_pipeline_${CI_PIPELINE_ID}.log"\nelse\n  LOGFILE="$HOME/cancel_pipeline.log"\nfi\nlog() { echo "$1" >> "$LOGFILE"; sync 2>/dev/null; echo "$1"; }\nlog ""\nlog "========================================"\nlog "EDAMAME Pipeline Cancellation Script"\nlog "Timestamp: $(date +%%Y-%%m-%%dT%%H:%%M:%%S)"\nlog "========================================"\nREASON="${1:-Policy violation detected}"\nlog "Reason: $REASON"\nlog "GITHUB_ACTIONS=$GITHUB_ACTIONS"\nlog "GITHUB_RUN_ID=$GITHUB_RUN_ID"\nlog "GITHUB_REPOSITORY=$GITHUB_REPOSITORY"\nlog "GITHUB_TOKEN length: ${#GITHUB_TOKEN}"\nlog "LOGFILE=$LOGFILE"\nif [ -n "$GITHUB_ACTIONS" ]; then\n  log "Detected GitHub Actions environment"\n  export GH_TOKEN="$GITHUB_TOKEN"\n  log "Executing: gh run cancel $GITHUB_RUN_ID --repo $GITHUB_REPOSITORY"\n  sync 2>/dev/null\n  if gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" >> "$LOGFILE" 2>&1; then\n    log "[OK] Pipeline cancellation command succeeded"\n  else\n    log "[ERROR] Pipeline cancellation command failed with exit code: $?"\n  fi\nelif [ -n "$GITLAB_CI" ]; then\n  log "Detected GitLab CI environment"\n  TOKEN="${GITLAB_TOKEN:-$CI_JOB_TOKEN}"\n  curl -s -X POST -H "PRIVATE-TOKEN: $TOKEN" "https://gitlab.com/api/v4/projects/${CI_PROJECT_ID}/pipelines/${CI_PIPELINE_ID}/cancel" >> "$LOGFILE" 2>&1\n  log "[OK] Pipeline cancellation command executed"\nelse\n  log "[ERROR] No CI environment detected"\n  exit 1\nfi\nlog "Script completed at: $(date +%%Y-%%m-%%dT%%H:%%M:%%S)"\nlog "========================================"\nsync 2>/dev/null\n' \
+              "$CAPTURED_GITHUB_ACTIONS" "$CAPTURED_GITHUB_RUN_ID" "$CAPTURED_GITHUB_REPOSITORY" "$CAPTURED_GITHUB_TOKEN" \
+              "$CAPTURED_GITLAB_CI" "$CAPTURED_CI_PROJECT_ID" "$CAPTURED_CI_PIPELINE_ID" "$CAPTURED_GITLAB_TOKEN" "$CAPTURED_CI_JOB_TOKEN"
+          }
+          case "$CANCEL_SCRIPT_PATH" in
+            /* | [A-Za-z]:*) CANCEL_SCRIPT_TARGET="$CANCEL_SCRIPT_PATH" ;;
+            *) CANCEL_SCRIPT_TARGET="$PWD/$CANCEL_SCRIPT_PATH" ;;
+          esac
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            # Read before the directory exists, so its access list closes it
+            # at once.
+            OWN_SID="$(powershell.exe -NoProfile -NonInteractive -Command '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value' | tr -d '\r')"
+            if [[ "$OWN_SID" != S-1-* ]]; then
+              echo "::error::Cannot read this account's SID for the cancellation script's access list"
+              exit 1
+            fi
+          fi
+          PRIVATE_DIR="$(mktemp -d "$(dirname "$CANCEL_SCRIPT_PATH")/.edamame-cancel-XXXXXX")"
+          (
+            # Entered once and used from then on as the current directory:
+            # another account that renames it away and puts its own in its
+            # place is not followed.
+            cd "$PRIVATE_DIR"
+            PRIVATE_FILE=
+            # A failure from here on leaves no copy of the script behind.
+            trap 'if [ -n "$PRIVATE_FILE" ]; then rm -f "$PRIVATE_FILE"; fi' EXIT
+            if [[ "$RUNNER_OS" == "Windows" ]]; then
+              # Git Bash keeps no mode: the access list protects the file.
+              MSYS_NO_PATHCONV=1 icacls "$(cygpath -w "$PWD")" /inheritance:r /grant:r "*${OWN_SID}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" > /dev/null
+            else
+              if [[ ! -O . ]]; then
+                echo "::error::The directory made for the cancellation script is not this account's"
+                exit 1
+              fi
+              if [[ "$RUNNER_OS" == "macOS" ]]; then
+                # Entries inherited from the parent's access list would reach
+                # the file: removed.
+                chmod -N . 2> /dev/null || true
+                if ls -led . | grep -q '^ *[0-9][0-9]*: '; then
+                  echo "::error::The directory made for the cancellation script keeps an access list"
+                  exit 1
+                fi
+              fi
+            fi
+            # Until its access list was set (macOS, Windows), another account
+            # may have put entries in the directory, a FIFO among them. The
+            # script goes in a new file with a name of its own: mktemp creates
+            # it exclusively and never opens an entry that is already there.
+            PRIVATE_FILE="$(mktemp ./cancel.XXXXXX)"
+            write_cancel_script > "$PRIVATE_FILE"
+            # On Linux the mode also masks entries of a default access list.
+            chmod 700 "$PRIVATE_FILE"
+            if [[ "$RUNNER_OS" == "Windows" ]]; then
+              MSYS_NO_PATHCONV=1 icacls "$(cygpath -w "$PWD/${PRIVATE_FILE#./}")" /inheritance:r /grant:r "*${OWN_SID}:F" "*S-1-5-18:F" "*S-1-5-32-544:F" > /dev/null
+            fi
+            if mv --version > /dev/null 2>&1; then
+              mv -f -T "$PRIVATE_FILE" "$CANCEL_SCRIPT_TARGET"
+            else
+              # BSD mv moves the file into a directory found at the path;
+              # rename(2) refuses it.
+              perl -e 'rename($ARGV[0], $ARGV[1]) or die "rename to $ARGV[1]: $!\n"' "$PRIVATE_FILE" "$CANCEL_SCRIPT_TARGET"
+            fi
+          )
+          # Another account may hold the directory open (Windows), or have
+          # left an entry in it before its access list was set: its removal
+          # is best effort.
+          rmdir "$PRIVATE_DIR" 2> /dev/null || echo "::warning::Could not remove the directory $PRIVATE_DIR"
+          # A custom path reaches the daemon in EDAMAME_CANCEL_PIPELINE_SCRIPT,
+          # which the installer, the disconnected start and sudo pass on; the
+          # daemon otherwise looks in HOME.
+          if [[ -n "${IN_CANCEL_PIPELINE_SCRIPT}" ]]; then
+            export EDAMAME_CANCEL_PIPELINE_SCRIPT="$CANCEL_SCRIPT_PATH"
+            echo "EDAMAME_CANCEL_PIPELINE_SCRIPT=$CANCEL_SCRIPT_PATH" >> "$GITHUB_ENV"
+          fi
           echo "[OK] Cancellation script created at $CANCEL_SCRIPT_PATH"
         fi
         if [[ "${IN_INCLUDE_LOCAL_TRAFFIC}" == "true" ]]; then
