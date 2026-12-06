@@ -229,6 +229,12 @@ inputs:
            not learned (unless promote_exceptions is true);
          - learning: this job's traffic is added, and a run that saw nothing new counts
            toward stability.
+         The check covers the job's egress sessions from its setup to the check. The
+         daemon's session list keeps a session for about 2 hours after its last packet,
+         whether or not it is in the whitelist, and a host past 100,000 sessions drops
+         some earlier: in a job of 2 hours or more, the sessions that ended more than
+         2 hours before the check may not be covered, and the teardown warns. A check
+         the daemon refuses certifies nothing and fails the job.
       Any failure to list or download the artifact fails the job; only an answered
       listing without an eligible artifact starts a new whitelist.
     required: false
@@ -474,6 +480,10 @@ runs:
 
     # The attack pattern gate of this job fails only on findings first seen
     # after its setup. Recorded once per job, at the first setup invocation.
+    # The same moment is kept in seconds since the epoch, for the steps that
+    # compare it with the clock (the two-hour limit of the auto-whitelist
+    # check) without parsing the text. One reading of the clock gives both,
+    # so they name the same second.
     - name: Record this job's setup time
       id: setup_scope
       if: >
@@ -488,8 +498,11 @@ runs:
         inputs.augment_custom_whitelists != 'true'
       shell: bash
       run: |
-        SETUP_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        NOW=$(date -u '+%s %Y-%m-%dT%H:%M:%SZ')
+        SETUP_EPOCH=${NOW%% *}
+        SETUP_TIME=${NOW#* }
         echo "EDAMAME_POSTURE_SETUP_TIME=$SETUP_TIME" >> "$GITHUB_ENV"
+        echo "EDAMAME_POSTURE_SETUP_EPOCH=$SETUP_EPOCH" >> "$GITHUB_ENV"
         echo "first_setup=true" >> "$GITHUB_OUTPUT"
         echo "This job's setup started at $SETUP_TIME"
 
@@ -2651,9 +2664,19 @@ runs:
     #   true, which adds it without review and says so;
     # - learning: the traffic is learned, and a run that saw nothing new
     #   counts toward stability.
+    # The check covers the job up to the check itself: a daemon from
+    # edamame_posture 2.3.5 refreshes its session list for the call and says
+    # so in its answer (one call); against an older daemon the call is
+    # repeated until the list has been refreshed, for about 70 seconds at
+    # most. The daemon's session list keeps a session for about 2 hours after
+    # its last packet, whether or not it is in the whitelist, and a busy host
+    # drops some earlier, so in a job set up 2 hours or more before the check
+    # the step warns that the sessions that ended more than 2 hours before it
+    # may not have been checked.
     # The step records the verdict and the next state; the job fails at the
     # end (after the artifact is saved) on a violation or when the check
-    # could not run (capture not running, daemon refusal).
+    # could not run (capture not running, daemon refusal). A refused check
+    # is not repeated.
     - name: Check and learn the auto-whitelist
       id: auto_whitelist_teardown
       if: ${{ inputs.dump_sessions_log == 'true' }}
