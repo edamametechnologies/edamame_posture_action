@@ -229,6 +229,12 @@ inputs:
            not learned (unless promote_exceptions is true);
          - learning: this job's traffic is added, and a run that saw nothing new counts
            toward stability.
+         The check covers the job's egress sessions from its setup to the check. The
+         daemon's session list keeps a session for about 2 hours after its last packet,
+         whether or not it is in the whitelist, and a host past 100,000 sessions drops
+         some earlier: in a job of 2 hours or more, the sessions that ended more than
+         2 hours before the check may not be covered, and the teardown warns. A check
+         the daemon refuses certifies nothing and fails the job.
       Any failure to list or download the artifact fails the job; only an answered
       listing without an eligible artifact starts a new whitelist.
     required: false
@@ -474,6 +480,10 @@ runs:
 
     # The attack pattern gate of this job fails only on findings first seen
     # after its setup. Recorded once per job, at the first setup invocation.
+    # The same moment is kept in seconds since the epoch, for the steps that
+    # compare it with the clock (the two-hour limit of the auto-whitelist
+    # check) without parsing the text. One reading of the clock gives both,
+    # so they name the same second.
     - name: Record this job's setup time
       id: setup_scope
       if: >
@@ -488,8 +498,11 @@ runs:
         inputs.augment_custom_whitelists != 'true'
       shell: bash
       run: |
-        SETUP_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        NOW=$(date -u '+%s %Y-%m-%dT%H:%M:%SZ')
+        SETUP_EPOCH=${NOW%% *}
+        SETUP_TIME=${NOW#* }
         echo "EDAMAME_POSTURE_SETUP_TIME=$SETUP_TIME" >> "$GITHUB_ENV"
+        echo "EDAMAME_POSTURE_SETUP_EPOCH=$SETUP_EPOCH" >> "$GITHUB_ENV"
         echo "first_setup=true" >> "$GITHUB_OUTPUT"
         echo "This job's setup started at $SETUP_TIME"
 
@@ -2385,6 +2398,237 @@ runs:
           echo "Whitelist: none requested"
         fi
 
+    # Attack pattern gate. It reads the findings before any step that can make
+    # the daemon read its session list again in full (setting a whitelist,
+    # the auto-whitelist setup and check, augmenting or creating a custom
+    # whitelist): with edamame_posture 2.3.5 such a read can score the
+    # sessions of the job's first minutes again and mark some of them
+    # anomalous, which can raise a finding the gate would then fail on. A
+    # failure here does not stop the steps after it: the job fails at the
+    # step "Fail on attack pattern findings", after the auto-whitelist check,
+    # so the whitelist steps, the auto-whitelist artifact and its verdict run
+    # whatever the gate found.
+    - name: Dump attack pattern findings if requested
+      id: attack_pattern_gate
+      continue-on-error: true
+      if: ${{ (inputs.dump_attack_pattern_findings || inputs.dump_vulnerability_findings) == 'true' }}
+      run: |
+        set -euo pipefail
+        cd
+        STATUS_FILE="${RUNNER_TEMP:-/tmp}/edamame_vulnerability_status.json"
+        FINDINGS_FILE="${RUNNER_TEMP:-/tmp}/edamame_vulnerability_findings.json"
+
+        # Dump per-finding details (finding_key, check, severity, description,
+        # process_*, destination_*, open_files, detection_basis). The action
+        # requires posture binaries that expose `attack-pattern-findings` and
+        # `attack-pattern-status --fail-on-findings` (edamame_posture >= 1.3.18
+        # has these names; the legacy `vulnerability-*` ones go in 3.0).
+        echo "Executing: $EDAMAME_POSTURE_CMD attack-pattern-findings --active-only"
+        $EDAMAME_POSTURE_CMD attack-pattern-findings --active-only 2>&1 | tee "$FINDINGS_FILE"
+
+        echo "Executing: $EDAMAME_POSTURE_CMD attack-pattern-status"
+        $EDAMAME_POSTURE_CMD attack-pattern-status | tee "$STATUS_FILE"
+        if [[ "${{ inputs.exit_on_attack_pattern_findings || inputs.exit_on_vulnerability_findings }}" == "true" ]]; then
+          # edamame_posture >= 2.0.3 scopes the gate itself (--since this job's
+          # setup); older binaries do not know the flag and are scoped below.
+          SINCE_ARGS=()
+          STATUS_HELP=$($EDAMAME_POSTURE_CMD attack-pattern-status --help 2>/dev/null || true)
+          if [[ -n "${EDAMAME_POSTURE_SETUP_TIME:-}" && "$STATUS_HELP" == *"--since"* ]]; then
+            SINCE_ARGS=(--since "$EDAMAME_POSTURE_SETUP_TIME")
+          fi
+          echo "Executing: $EDAMAME_POSTURE_CMD attack-pattern-status --fail-on-findings ${SINCE_ARGS[*]:-}"
+          gate_rc=0
+          $EDAMAME_POSTURE_CMD attack-pattern-status --fail-on-findings ${SINCE_ARGS[@]+"${SINCE_ARGS[@]}"} || gate_rc=$?
+          if [[ "$gate_rc" -ne 1 ]]; then
+            # 0: no active HIGH/CRITICAL finding. 2 and up: the detector is off
+            # or stalled, its adjudication stays withheld, or the daemon did not
+            # answer. None of that depends on when a finding was first seen.
+            exit "$gate_rc"
+          fi
+
+          # Exit 1: active HIGH/CRITICAL findings. On a persistent self-hosted
+          # runner the daemon and its finding history outlive the job, so a
+          # finding an earlier job left active would fail every later job. This
+          # job's gate fails only on findings first seen after its setup
+          # (EDAMAME_POSTURE_SETUP_TIME); the older ones are printed as warnings
+          # with their first-seen time. Nothing is dismissed or cleared.
+          #
+          # A finding is older when any of these holds:
+          #   - its key was active when this job's setup recorded the findings
+          #     present (EDAMAME_POSTURE_GATE_BASELINE), and nothing had been
+          #     first seen since the setup started at that point;
+          #   - the newest first detection of the whole history (the report's
+          #     `timestamp`) predates the setup, so nothing is newer;
+          #   - the finding carries its own `first_detected` and it predates the
+          #     setup (daemons that report it per finding).
+          SCOPE_RAW="${RUNNER_TEMP:-/tmp}/edamame_gate_scope_raw.txt"
+          SCOPE_FILE="${RUNNER_TEMP:-/tmp}/edamame_gate_scope.json"
+          BASELINE_FILE="${EDAMAME_POSTURE_GATE_BASELINE:-}"
+          if [[ -z "$BASELINE_FILE" || ! -f "$BASELINE_FILE" ]]; then
+            BASELINE_FILE="${RUNNER_TEMP:-/tmp}/edamame_gate_no_baseline.json"
+            echo 'null' > "$BASELINE_FILE"
+          fi
+          if ! $EDAMAME_POSTURE_CMD attack-pattern-findings --active-only > "$SCOPE_RAW" 2>/dev/null \
+            || ! sed -n '/^{/,$p' "$SCOPE_RAW" | jq -c \
+              --slurpfile baseline "$BASELINE_FILE" \
+              --arg setup_time "${EDAMAME_POSTURE_SETUP_TIME:-}" '
+              def utc_second: if type == "string"
+                then ((capture("^(?<t>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})([.][0-9]+)?(Z|[+]00:00)$") | .t) // null)
+                else null end;
+              def esc: tostring | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+              ($setup_time | utc_second) as $setup
+              | (.timestamp // null) as $newest_text
+              | ($newest_text | utc_second) as $newest
+              | ($baseline[0] // null) as $b
+              | ($b != null and $b.usable == true) as $b_ok
+              | [($b.findings // [])[] | .finding_key] as $known
+              | ($setup != null and $newest != null and $newest < $setup) as $none_new
+              | [(.findings // [])[]
+                  | select((.dismissed // false) | not)
+                  | select((.severity // "" | ascii_upcase) as $s | $s == "HIGH" or $s == "CRITICAL")
+                  | (.first_detected // null) as $first_text
+                  | ($first_text | utc_second) as $first
+                  | (.finding_key // "") as $k
+                  | ($b_ok and $k != "" and any($known[]; . == $k)) as $known_at_setup
+                  | {older: ($known_at_setup or $none_new
+                             or ($setup != null and $first != null and $first < $setup)),
+                     line: ("\(.severity) \(.check // "?") (key \($k))"
+                            + (if (.process_name // "") != "" then ", process \(.process_name)" else "" end)
+                            + (if (.destination_domain // .destination_ip // "") != ""
+                               then ", destination \(.destination_domain // .destination_ip)" else "" end)
+                            + ": "
+                            + (if $first != null then "first seen \($first_text)"
+                               elif $known_at_setup and ($b.report_timestamp // null) != null
+                               then "first seen no later than \($b.report_timestamp)"
+                               elif $known_at_setup then "already active when this job was set up"
+                               elif $none_new then "first seen no later than \($newest_text)"
+                               else "first seen after this job was set up" end)
+                            | esc)}]
+              | {baseline: (if $b == null then "none" elif $b_ok then "usable" else "unusable" end),
+                 alertable: length,
+                 new: [.[] | select(.older | not) | .line],
+                 older: [.[] | select(.older) | .line]}' > "$SCOPE_FILE"; then
+            echo "::error::Could not list the active findings to tell this job's from older ones; every active finding counts."
+            exit 1
+          fi
+          read -r ALERTABLE NEW_COUNT OLDER_COUNT BASELINE_STATE < <(jq -r '"\(.alertable) \(.new | length) \(.older | length) \(.baseline)"' "$SCOPE_FILE" | tr -d '\r')
+          SETUP_TIME="${EDAMAME_POSTURE_SETUP_TIME:-}"
+          if [[ -z "$SETUP_TIME" ]]; then
+            echo "No setup time was recorded for this job (its setup did not run through this version of the action), so every active finding counts."
+          elif [[ "$BASELINE_STATE" != "usable" ]]; then
+            echo "No usable record of the findings present at this job's setup ($BASELINE_STATE): a finding counts as older only if nothing at all was first seen after the setup."
+          fi
+          if [[ "$ALERTABLE" -eq 0 ]]; then
+            echo "::error::The detector reports active HIGH/CRITICAL findings, but none could be listed to tell this job's from older ones; every active finding counts."
+            exit 1
+          fi
+          jq -r '.older[]' "$SCOPE_FILE" | tr -d '\r' | while IFS= read -r line; do
+            echo "::warning title=Attack pattern finding from before this job::${line}. This job set up at ${SETUP_TIME}; the finding does not fail it and stays in the history: triage it on the runner and dismiss it if it is benign."
+          done
+          if [[ "$NEW_COUNT" -gt 0 ]]; then
+            jq -r '.new[]' "$SCOPE_FILE" | tr -d '\r' | while IFS= read -r line; do
+              echo "::error title=Attack pattern finding from this job::${line}"
+            done
+            echo "$NEW_COUNT active HIGH/CRITICAL finding(s) first seen after this job's setup${SETUP_TIME:+ ($SETUP_TIME)}; $OLDER_COUNT older one(s) reported as warnings."
+            exit 1
+          fi
+          echo "All $ALERTABLE active HIGH/CRITICAL finding(s) predate this job's setup ($SETUP_TIME): reported as warnings, not failing this job. The finding history is unchanged."
+        fi
+      shell: bash
+
+    - name: Dump attack pattern debug trace if requested
+      id: dump_attack_pattern_trace
+      # always(): the trace matters most when the findings gate above has
+      # failed, and it also runs after a failed earlier step.
+      if: ${{ inputs.dump_attack_pattern_trace == 'true' && always() }}
+      run: |
+        set -euo pipefail
+        cd
+        # This step also runs after a failure: when the job's setup never
+        # exported the posture command there is no daemon to ask, and the
+        # setup's own error is the one to read.
+        if [[ -z "${EDAMAME_POSTURE_CMD:-}" ]]; then
+          echo "No EDAMAME Posture command in this job (its setup did not complete): no trace to dump."
+          exit 0
+        fi
+        # Canonical CI capture path for the FP replay corpus
+        # (see edamame_core/docs/ai-security/14-corpora-and-replay.md). Dumps three artifacts the
+        # operator-side `tools/ingest_ci_fp_corpus.sh` shaper consumes:
+        #
+        #   trace.json     The full VulnerabilityDebugTrace JSON from
+        #                  the latest detector tick (`input_snapshot`,
+        #                  `deterministic_findings`, `llm_decision`,
+        #                  ...) -- this is the deterministic replay
+        #                  input for `cargo test --test fp_replay`.
+        #
+        #   findings.json  Active findings for cross-reference (a
+        #                  human picks which finding maps to which
+        #                  FP-ID).
+        #
+        #   meta.json      Workflow run provenance so the corpus
+        #                  envelope can record where the trace came
+        #                  from without the operator typing it.
+        #
+        # Requires a posture binary that exposes
+        # `attack-pattern-debug-trace --latest`
+        # (edamame_posture >= 1.3.18+).
+        OUT_DIR="${RUNNER_TEMP:-/tmp}/edamame-fp-capture"
+        mkdir -p "$OUT_DIR"
+        TRACE_FILE="$OUT_DIR/trace.json"
+        FINDINGS_FILE="$OUT_DIR/findings.json"
+        META_FILE="$OUT_DIR/meta.json"
+
+        echo "Executing: $EDAMAME_POSTURE_CMD attack-pattern-debug-trace --latest"
+        # Fail-soft on older posture binaries: emit a `{"error": ...}`
+        # envelope so the artifact still uploads and the ingestion
+        # script can surface a meaningful message.
+        if ! $EDAMAME_POSTURE_CMD attack-pattern-debug-trace --latest > "$TRACE_FILE" 2>&1; then
+          echo "::warning::attack-pattern-debug-trace failed (posture binary may predate 1.3.18). Captured stderr in trace.json."
+          # Re-wrap stderr as a JSON-readable error envelope.
+          err_msg="$(cat "$TRACE_FILE")"
+          jq -n --arg err "$err_msg" '{"error": $err}' > "$TRACE_FILE" || true
+        fi
+
+        echo "Executing: $EDAMAME_POSTURE_CMD attack-pattern-findings --active-only"
+        $EDAMAME_POSTURE_CMD attack-pattern-findings --active-only > "$FINDINGS_FILE" 2>&1 || true
+
+        # Provenance for the corpus envelope.
+        CORE_VERSION=""
+        if VINFO="$($EDAMAME_POSTURE_CMD --version 2>/dev/null)"; then
+          CORE_VERSION="$(echo "$VINFO" | awk 'NR==1 {print $NF}')"
+        fi
+        cat > "$META_FILE" <<META_EOF
+        {
+          "captured_at":          "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+          "captured_from_host":   "$(hostname -s 2>/dev/null || echo "ci-runner")",
+          "captured_from_runner": "${RUNNER_NAME:-unknown}",
+          "captured_from_os":     "${RUNNER_OS:-unknown}",
+          "captured_from_arch":   "${RUNNER_ARCH:-unknown}",
+          "captured_from_core_version": "${CORE_VERSION}",
+          "github_repository":    "${GITHUB_REPOSITORY:-}",
+          "github_workflow":      "${GITHUB_WORKFLOW:-}",
+          "github_run_id":        "${GITHUB_RUN_ID:-}",
+          "github_run_number":    "${GITHUB_RUN_NUMBER:-}",
+          "github_sha":           "${GITHUB_SHA:-}",
+          "github_ref":           "${GITHUB_REF:-}",
+          "github_job":           "${GITHUB_JOB:-}"
+        }
+        META_EOF
+        echo "Wrote FP-capture artifact to: $OUT_DIR"
+        ls -la "$OUT_DIR"
+        echo "fp_capture_dir=$OUT_DIR" >> "$GITHUB_OUTPUT"
+      shell: bash
+
+    - name: Upload attack pattern debug trace artifact
+      if: ${{ inputs.dump_attack_pattern_trace == 'true' && always() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: edamame-fp-capture-${{ github.run_id }}-${{ github.job }}-${{ strategy.job-index || '0' }}
+        path: ${{ steps.dump_attack_pattern_trace.outputs.fp_capture_dir }}
+        retention-days: 30
+        overwrite: true
+        if-no-files-found: warn
+
     # Auto-whitelist: take this runner pool's whitelist from a trusted
     # earlier run (same workflow, branch and repository, never a fork),
     # decide this run's mode from the state it was saved with, and load it.
@@ -2651,9 +2895,19 @@ runs:
     #   true, which adds it without review and says so;
     # - learning: the traffic is learned, and a run that saw nothing new
     #   counts toward stability.
+    # The check covers the job up to the check itself: a daemon from
+    # edamame_posture 2.3.5 refreshes its session list for the call and says
+    # so in its answer (one call); against an older daemon the call is
+    # repeated until the list has been refreshed, for about 70 seconds at
+    # most. The daemon's session list keeps a session for about 2 hours after
+    # its last packet, whether or not it is in the whitelist, and a busy host
+    # drops some earlier, so in a job set up 2 hours or more before the check
+    # the step warns that the sessions that ended more than 2 hours before it
+    # may not have been checked.
     # The step records the verdict and the next state; the job fails at the
     # end (after the artifact is saved) on a violation or when the check
-    # could not run (capture not running, daemon refusal).
+    # could not run (capture not running, daemon refusal). A refused check
+    # is not repeated.
     - name: Check and learn the auto-whitelist
       id: auto_whitelist_teardown
       if: ${{ inputs.dump_sessions_log == 'true' }}
@@ -2662,224 +2916,15 @@ runs:
         AW_PROMOTE: ${{ inputs.promote_exceptions }}
       run: bash "$GITHUB_ACTION_PATH/scripts/auto_whitelist.sh" teardown
 
-    - name: Dump attack pattern findings if requested
-      if: ${{ (inputs.dump_attack_pattern_findings || inputs.dump_vulnerability_findings) == 'true' }}
-      run: |
-        set -euo pipefail
-        cd
-        STATUS_FILE="${RUNNER_TEMP:-/tmp}/edamame_vulnerability_status.json"
-        FINDINGS_FILE="${RUNNER_TEMP:-/tmp}/edamame_vulnerability_findings.json"
-
-        # Dump per-finding details (finding_key, check, severity, description,
-        # process_*, destination_*, open_files, detection_basis). The action
-        # requires posture binaries that expose `attack-pattern-findings` and
-        # `attack-pattern-status --fail-on-findings` (edamame_posture >= 1.3.18
-        # has these names; the legacy `vulnerability-*` ones go in 3.0).
-        echo "Executing: $EDAMAME_POSTURE_CMD attack-pattern-findings --active-only"
-        $EDAMAME_POSTURE_CMD attack-pattern-findings --active-only 2>&1 | tee "$FINDINGS_FILE"
-
-        echo "Executing: $EDAMAME_POSTURE_CMD attack-pattern-status"
-        $EDAMAME_POSTURE_CMD attack-pattern-status | tee "$STATUS_FILE"
-        if [[ "${{ inputs.exit_on_attack_pattern_findings || inputs.exit_on_vulnerability_findings }}" == "true" ]]; then
-          # edamame_posture >= 2.0.3 scopes the gate itself (--since this job's
-          # setup); older binaries do not know the flag and are scoped below.
-          SINCE_ARGS=()
-          STATUS_HELP=$($EDAMAME_POSTURE_CMD attack-pattern-status --help 2>/dev/null || true)
-          if [[ -n "${EDAMAME_POSTURE_SETUP_TIME:-}" && "$STATUS_HELP" == *"--since"* ]]; then
-            SINCE_ARGS=(--since "$EDAMAME_POSTURE_SETUP_TIME")
-          fi
-          echo "Executing: $EDAMAME_POSTURE_CMD attack-pattern-status --fail-on-findings ${SINCE_ARGS[*]:-}"
-          gate_rc=0
-          $EDAMAME_POSTURE_CMD attack-pattern-status --fail-on-findings ${SINCE_ARGS[@]+"${SINCE_ARGS[@]}"} || gate_rc=$?
-          if [[ "$gate_rc" -ne 1 ]]; then
-            # 0: no active HIGH/CRITICAL finding. 2 and up: the detector is off
-            # or stalled, its adjudication stays withheld, or the daemon did not
-            # answer. None of that depends on when a finding was first seen.
-            exit "$gate_rc"
-          fi
-
-          # Exit 1: active HIGH/CRITICAL findings. On a persistent self-hosted
-          # runner the daemon and its finding history outlive the job, so a
-          # finding an earlier job left active would fail every later job. This
-          # job's gate fails only on findings first seen after its setup
-          # (EDAMAME_POSTURE_SETUP_TIME); the older ones are printed as warnings
-          # with their first-seen time. Nothing is dismissed or cleared.
-          #
-          # A finding is older when any of these holds:
-          #   - its key was active when this job's setup recorded the findings
-          #     present (EDAMAME_POSTURE_GATE_BASELINE), and nothing had been
-          #     first seen since the setup started at that point;
-          #   - the newest first detection of the whole history (the report's
-          #     `timestamp`) predates the setup, so nothing is newer;
-          #   - the finding carries its own `first_detected` and it predates the
-          #     setup (daemons that report it per finding).
-          SCOPE_RAW="${RUNNER_TEMP:-/tmp}/edamame_gate_scope_raw.txt"
-          SCOPE_FILE="${RUNNER_TEMP:-/tmp}/edamame_gate_scope.json"
-          BASELINE_FILE="${EDAMAME_POSTURE_GATE_BASELINE:-}"
-          if [[ -z "$BASELINE_FILE" || ! -f "$BASELINE_FILE" ]]; then
-            BASELINE_FILE="${RUNNER_TEMP:-/tmp}/edamame_gate_no_baseline.json"
-            echo 'null' > "$BASELINE_FILE"
-          fi
-          if ! $EDAMAME_POSTURE_CMD attack-pattern-findings --active-only > "$SCOPE_RAW" 2>/dev/null \
-            || ! sed -n '/^{/,$p' "$SCOPE_RAW" | jq -c \
-              --slurpfile baseline "$BASELINE_FILE" \
-              --arg setup_time "${EDAMAME_POSTURE_SETUP_TIME:-}" '
-              def utc_second: if type == "string"
-                then ((capture("^(?<t>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})([.][0-9]+)?(Z|[+]00:00)$") | .t) // null)
-                else null end;
-              def esc: tostring | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
-              ($setup_time | utc_second) as $setup
-              | (.timestamp // null) as $newest_text
-              | ($newest_text | utc_second) as $newest
-              | ($baseline[0] // null) as $b
-              | ($b != null and $b.usable == true) as $b_ok
-              | [($b.findings // [])[] | .finding_key] as $known
-              | ($setup != null and $newest != null and $newest < $setup) as $none_new
-              | [(.findings // [])[]
-                  | select((.dismissed // false) | not)
-                  | select((.severity // "" | ascii_upcase) as $s | $s == "HIGH" or $s == "CRITICAL")
-                  | (.first_detected // null) as $first_text
-                  | ($first_text | utc_second) as $first
-                  | (.finding_key // "") as $k
-                  | ($b_ok and $k != "" and any($known[]; . == $k)) as $known_at_setup
-                  | {older: ($known_at_setup or $none_new
-                             or ($setup != null and $first != null and $first < $setup)),
-                     line: ("\(.severity) \(.check // "?") (key \($k))"
-                            + (if (.process_name // "") != "" then ", process \(.process_name)" else "" end)
-                            + (if (.destination_domain // .destination_ip // "") != ""
-                               then ", destination \(.destination_domain // .destination_ip)" else "" end)
-                            + ": "
-                            + (if $first != null then "first seen \($first_text)"
-                               elif $known_at_setup and ($b.report_timestamp // null) != null
-                               then "first seen no later than \($b.report_timestamp)"
-                               elif $known_at_setup then "already active when this job was set up"
-                               elif $none_new then "first seen no later than \($newest_text)"
-                               else "first seen after this job was set up" end)
-                            | esc)}]
-              | {baseline: (if $b == null then "none" elif $b_ok then "usable" else "unusable" end),
-                 alertable: length,
-                 new: [.[] | select(.older | not) | .line],
-                 older: [.[] | select(.older) | .line]}' > "$SCOPE_FILE"; then
-            echo "::error::Could not list the active findings to tell this job's from older ones; every active finding counts."
-            exit 1
-          fi
-          read -r ALERTABLE NEW_COUNT OLDER_COUNT BASELINE_STATE < <(jq -r '"\(.alertable) \(.new | length) \(.older | length) \(.baseline)"' "$SCOPE_FILE" | tr -d '\r')
-          SETUP_TIME="${EDAMAME_POSTURE_SETUP_TIME:-}"
-          if [[ -z "$SETUP_TIME" ]]; then
-            echo "No setup time was recorded for this job (its setup did not run through this version of the action), so every active finding counts."
-          elif [[ "$BASELINE_STATE" != "usable" ]]; then
-            echo "No usable record of the findings present at this job's setup ($BASELINE_STATE): a finding counts as older only if nothing at all was first seen after the setup."
-          fi
-          if [[ "$ALERTABLE" -eq 0 ]]; then
-            echo "::error::The detector reports active HIGH/CRITICAL findings, but none could be listed to tell this job's from older ones; every active finding counts."
-            exit 1
-          fi
-          jq -r '.older[]' "$SCOPE_FILE" | tr -d '\r' | while IFS= read -r line; do
-            echo "::warning title=Attack pattern finding from before this job::${line}. This job set up at ${SETUP_TIME}; the finding does not fail it and stays in the history: triage it on the runner and dismiss it if it is benign."
-          done
-          if [[ "$NEW_COUNT" -gt 0 ]]; then
-            jq -r '.new[]' "$SCOPE_FILE" | tr -d '\r' | while IFS= read -r line; do
-              echo "::error title=Attack pattern finding from this job::${line}"
-            done
-            echo "$NEW_COUNT active HIGH/CRITICAL finding(s) first seen after this job's setup${SETUP_TIME:+ ($SETUP_TIME)}; $OLDER_COUNT older one(s) reported as warnings."
-            exit 1
-          fi
-          echo "All $ALERTABLE active HIGH/CRITICAL finding(s) predate this job's setup ($SETUP_TIME): reported as warnings, not failing this job. The finding history is unchanged."
-        fi
+    # The attack pattern gate (above, before the whitelist steps) does not
+    # stop the steps after it; its failure fails the job here, and the steps
+    # below run or are skipped as after any other failed step.
+    - name: Fail on attack pattern findings
+      if: ${{ steps.attack_pattern_gate.outcome == 'failure' }}
       shell: bash
-
-    - name: Dump attack pattern debug trace if requested
-      id: dump_attack_pattern_trace
-      # always(): the trace matters most when the findings gate above has
-      # just failed the job, which would otherwise skip this step.
-      if: ${{ inputs.dump_attack_pattern_trace == 'true' && always() }}
       run: |
-        set -euo pipefail
-        cd
-        # This step also runs after a failure: when the job's setup never
-        # exported the posture command there is no daemon to ask, and the
-        # setup's own error is the one to read.
-        if [[ -z "${EDAMAME_POSTURE_CMD:-}" ]]; then
-          echo "No EDAMAME Posture command in this job (its setup did not complete): no trace to dump."
-          exit 0
-        fi
-        # Canonical CI capture path for the FP replay corpus
-        # (see edamame_core/docs/ai-security/14-corpora-and-replay.md). Dumps three artifacts the
-        # operator-side `tools/ingest_ci_fp_corpus.sh` shaper consumes:
-        #
-        #   trace.json     The full VulnerabilityDebugTrace JSON from
-        #                  the latest detector tick (`input_snapshot`,
-        #                  `deterministic_findings`, `llm_decision`,
-        #                  ...) -- this is the deterministic replay
-        #                  input for `cargo test --test fp_replay`.
-        #
-        #   findings.json  Active findings for cross-reference (a
-        #                  human picks which finding maps to which
-        #                  FP-ID).
-        #
-        #   meta.json      Workflow run provenance so the corpus
-        #                  envelope can record where the trace came
-        #                  from without the operator typing it.
-        #
-        # Requires a posture binary that exposes
-        # `attack-pattern-debug-trace --latest`
-        # (edamame_posture >= 1.3.18+).
-        OUT_DIR="${RUNNER_TEMP:-/tmp}/edamame-fp-capture"
-        mkdir -p "$OUT_DIR"
-        TRACE_FILE="$OUT_DIR/trace.json"
-        FINDINGS_FILE="$OUT_DIR/findings.json"
-        META_FILE="$OUT_DIR/meta.json"
-
-        echo "Executing: $EDAMAME_POSTURE_CMD attack-pattern-debug-trace --latest"
-        # Fail-soft on older posture binaries: emit a `{"error": ...}`
-        # envelope so the artifact still uploads and the ingestion
-        # script can surface a meaningful message.
-        if ! $EDAMAME_POSTURE_CMD attack-pattern-debug-trace --latest > "$TRACE_FILE" 2>&1; then
-          echo "::warning::attack-pattern-debug-trace failed (posture binary may predate 1.3.18). Captured stderr in trace.json."
-          # Re-wrap stderr as a JSON-readable error envelope.
-          err_msg="$(cat "$TRACE_FILE")"
-          jq -n --arg err "$err_msg" '{"error": $err}' > "$TRACE_FILE" || true
-        fi
-
-        echo "Executing: $EDAMAME_POSTURE_CMD attack-pattern-findings --active-only"
-        $EDAMAME_POSTURE_CMD attack-pattern-findings --active-only > "$FINDINGS_FILE" 2>&1 || true
-
-        # Provenance for the corpus envelope.
-        CORE_VERSION=""
-        if VINFO="$($EDAMAME_POSTURE_CMD --version 2>/dev/null)"; then
-          CORE_VERSION="$(echo "$VINFO" | awk 'NR==1 {print $NF}')"
-        fi
-        cat > "$META_FILE" <<META_EOF
-        {
-          "captured_at":          "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-          "captured_from_host":   "$(hostname -s 2>/dev/null || echo "ci-runner")",
-          "captured_from_runner": "${RUNNER_NAME:-unknown}",
-          "captured_from_os":     "${RUNNER_OS:-unknown}",
-          "captured_from_arch":   "${RUNNER_ARCH:-unknown}",
-          "captured_from_core_version": "${CORE_VERSION}",
-          "github_repository":    "${GITHUB_REPOSITORY:-}",
-          "github_workflow":      "${GITHUB_WORKFLOW:-}",
-          "github_run_id":        "${GITHUB_RUN_ID:-}",
-          "github_run_number":    "${GITHUB_RUN_NUMBER:-}",
-          "github_sha":           "${GITHUB_SHA:-}",
-          "github_ref":           "${GITHUB_REF:-}",
-          "github_job":           "${GITHUB_JOB:-}"
-        }
-        META_EOF
-        echo "Wrote FP-capture artifact to: $OUT_DIR"
-        ls -la "$OUT_DIR"
-        echo "fp_capture_dir=$OUT_DIR" >> "$GITHUB_OUTPUT"
-      shell: bash
-
-    - name: Upload attack pattern debug trace artifact
-      if: ${{ inputs.dump_attack_pattern_trace == 'true' && always() }}
-      uses: actions/upload-artifact@v4
-      with:
-        name: edamame-fp-capture-${{ github.run_id }}-${{ github.job }}-${{ strategy.job-index || '0' }}
-        path: ${{ steps.dump_attack_pattern_trace.outputs.fp_capture_dir }}
-        retention-days: 30
-        overwrite: true
-        if-no-files-found: warn
+        echo "The attack pattern gate failed: see the step 'Dump attack pattern findings if requested', which read the findings before the whitelist steps."
+        exit 1
 
     - name: Dump sessions log if requested
       if: ${{ inputs.dump_sessions_log == 'true' }}
@@ -2958,7 +3003,7 @@ runs:
         EDAMAME_POSTURE_CMD: ${{ env.EDAMAME_POSTURE_CMD }}
 
     - name: Collect EDAMAME daemon logs if requested
-      if: ${{ inputs.display_logs == 'true' }}
+      if: ${{ always() && inputs.display_logs == 'true' }}
       shell: bash
       run: |
         set +e

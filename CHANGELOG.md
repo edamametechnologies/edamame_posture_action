@@ -12,15 +12,74 @@ README "Pinning" section.
 
 ## [Unreleased]
 
+### Added
+
+- `auto_whitelist`: a job whose setup is 2 hours or more before the teardown
+  check now gets a warning, in the job log and the job summary. The daemon's
+  session list keeps a session for about 2 hours after its last packet,
+  whether or not it is in the whitelist, and a host past 100,000 sessions
+  drops some earlier, so the traffic of such a job that ended more than 2
+  hours before the check may be neither checked (enforcing run) nor learned
+  (learning run), and nothing said so. The verdict is not changed by the
+  warning. The setup also exports `EDAMAME_POSTURE_SETUP_EPOCH`, the job's
+  setup time in seconds since the epoch.
+
+### Changed
+
+- The attack pattern gate now reads the findings before the auto-whitelist
+  and custom whitelist steps, so it is not affected by what those steps make
+  the daemon re-read; a gate failure still fails the job after the
+  auto-whitelist check, and the steps in between run as before.
+
 ### Fixed
 
+- `display_logs`: the daemon's logs are now collected when an earlier step
+  of the same invocation failed, the attack-pattern gate included, which is
+  the case the README recommends the input for. The step was skipped there.
+
 - `auto_whitelist`: the teardown check now covers the last minute of a job's
-  traffic. The daemon refreshes its session list about once a minute, and a
-  connection opened shortly before the teardown was neither checked (an
-  enforcing run could pass with it) nor learned. The teardown repeats the
-  check until the daemon's list has been refreshed, for at most about 70
-  seconds, which lengthens the teardown of jobs that use `auto_whitelist` by
-  up to that time.
+  traffic. A daemon before edamame_posture 2.3.5 refreshes its session list
+  about once a minute, and a connection opened shortly before the teardown
+  was neither checked (an enforcing run could pass with it) nor learned.
+  With such a daemon the teardown repeats the check until the daemon's list
+  has been refreshed, or until a call made about 70 seconds after the first
+  one found no change, which lengthens the teardown of jobs that use
+  `auto_whitelist` by about that time. The time the repeated calls take
+  counts toward those 70 seconds, so a daemon that answers slowly is asked
+  fewer times instead of as many times as one that answers at once. From
+  edamame_posture 2.3.5 the daemon refreshes its session list for the check
+  itself and says so in its answer: the teardown then makes one call, which
+  normally takes one capture pass and about 2 seconds and can take up to
+  about three minutes when a pass is slow (a learning run's second call,
+  which learns, waits for a pass of its own). The teardown says what it
+  checks before its first call. A check the daemon refuses is not repeated:
+  it certifies nothing and fails the job.
+- `auto_whitelist`: a teardown check whose answer reports a success without
+  the number of sessions checked or the list of those not in the whitelist
+  now fails the job as a refused check does ("Nothing is certified"). Since
+  the auto-whitelist was reworked in 1.2.0, such an answer was read as no
+  session and an empty list, and an enforcing run passed on it. It is refused
+  at once, without the repeat an older daemon gets, and so is an answer that
+  is not one JSON document: a later answer is never compared with one the
+  teardown cannot read. The learning call is read the same way: a success
+  without the learned whitelist or the list of endpoints it added fails the
+  run.
+- `auto_whitelist`: a check the daemon refuses now gets the `refused`
+  verdict, and the job fails with the daemon's reason ("Nothing is
+  certified"). After a call the daemon refuses, edamame_posture prints the
+  daemon's log on its standard output, after the answer. Since the
+  auto-whitelist was reworked in 1.2.0, the teardown read that output as one
+  answer, could not read it, and failed the job as if edamame_posture were
+  older than 2.0.3, with the daemon's reason only in the step's error output.
+  A refusal is now read from the first line of the output; every other
+  answer, a success above all, is still read whole.
+- `auto_whitelist`: a learning run counts as stable only when the check saw
+  nothing outside the whitelist and the learning call added nothing. An
+  endpoint that reached the daemon's session list between the two calls was
+  added without breaking the run of stable runs, so the whitelist could be
+  enforced right after a run that added to it. With edamame_posture 2.3.5,
+  which reads the list afresh for each call, the two calls always read two
+  capture passes.
 - `dump_attack_pattern_trace`: the trace is now dumped when
   `exit_on_attack_pattern_findings` (or `exit_on_vulnerability_findings`)
   fails the job in the same invocation. Before, the failing gate skipped the

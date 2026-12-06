@@ -358,6 +358,7 @@ A job that only reads public repositories needs neither. In a private repository
 
 1. **Record this job's setup time** (first setup of the job)  
    - Exports `EDAMAME_POSTURE_SETUP_TIME`, the start of the job's setup; the attack pattern gate fails only on findings first seen after it (see [Persistent self-hosted runners](#persistent-self-hosted-runners-only-this-jobs-findings-fail-the-gate))
+   - Exports the same moment in seconds since the epoch as `EDAMAME_POSTURE_SETUP_EPOCH`
 
 1. **Dependencies**  
    Checks for and installs required dependencies for your runner's OS—wget, curl, jq, Node.js, GitHub CLI (gh), etc.—using the appropriate package manager:
@@ -465,9 +466,11 @@ A job that only reads public repositories needs neither. In a private repository
    - If `checkout` is true, tries up to 10 times to fetch and check out the specified branch
 
 1. **Check and learn the auto-whitelist** (teardown, if the auto-whitelist was set up in this job)  
-   - Checks this job's egress sessions (active since its setup) against the whitelist file it downloaded, not against whatever the daemon holds
+   - Checks this job's egress sessions, from its setup to the check, against the whitelist file it downloaded, not against whatever the daemon holds
+   - With edamame_posture 2.3.5 and later the daemon refreshes its session list for the check: one call, which normally takes one capture pass and about 2 seconds and can take up to about three minutes when a pass is slow. An older daemon refreshes its list about once a minute: the check is repeated until that list has changed, for about 70 seconds
+   - The daemon's session list keeps a session for about 2 hours after its last packet, whether or not it is in the whitelist, and a busy host can drop sessions earlier: when the job's setup is 2 hours or more before the check, the sessions that ended more than 2 hours before the check may not be checked, and the step warns
    - Enforcing run: anything outside the whitelist is a violation and is not learned (unless `promote_exceptions` is true); learning run: the traffic is added and a run that saw nothing new counts toward stability
-   - Records the verdict in `auto_whitelist_verdict.json`
+   - Records the verdict in `auto_whitelist_verdict.json`. A check the daemon refuses certifies nothing: it is not repeated, and the job fails
 
 1. **Dump sessions log**  
    - If `dump_sessions_log` is true, retrieves network sessions from daemon
@@ -1372,7 +1375,10 @@ Each run starts in the mode its saved state says, decided **before** the run:
 
 What is checked and learned:
 
-- **Only this job's traffic**: the sessions active since the job's setup. On a persistent self-hosted runner, the daemon's history from earlier jobs is not counted.
+- **Only this job's traffic**: the egress sessions active since the job's setup, up to the teardown check. On a persistent self-hosted runner, the daemon's history from earlier jobs is not counted.
+- **Up to the check**: a connection opened shortly before the teardown is normally checked too. With edamame_posture 2.3.5 and later, the daemon refreshes its session list for the check and its answer says up to when: the teardown makes one call, which normally takes one capture pass and about 2 seconds and can take up to about three minutes when a pass is slow. An older daemon refreshes its list about once a minute and answers from the list it has: the teardown repeats the check until that list has changed, for about 70 seconds (the time the calls take counts toward them). A learning run then learns in a second call, which waits for a capture pass of its own with 2.3.5 and later (up to about three minutes more).
+- **Within two hours**: the daemon's session list keeps a session for about 2 hours after its last packet, whether or not it is in the whitelist, and a host past 100,000 sessions drops some earlier. When the job's setup is 2 hours or more before the teardown check, the traffic of the job that ended more than 2 hours before the check may already be gone from the daemon's list: an enforcing run may not check it, and a learning run may not learn it. The teardown then warns (in the job log and the job summary); the verdict covers the sessions the daemon still held and is not changed by the warning. To be sure the whole job is checked, keep it within 2 hours of its setup.
+- **A refused check certifies nothing**: the daemon refuses the check when it cannot vouch for its session list: the capture is not running, it was being started, stopped or restarted, or had its sessions cleared or its filter changed, while the check ran; the list could not be refreshed; demo mode is on; or the session filter keeps local traffic only. The teardown does not repeat a refused check. The verdict is `refused`, nothing is learned or counted, and the job fails with the daemon's reason. An answer that reports a success without the number of sessions checked and the list of those outside the whitelist is refused the same way, with the action's own reason.
 - **Against the whitelist file the job downloaded**, not against whatever the daemon holds: another job on a shared daemon, or a build step, cannot change what this job is checked against or what gets saved.
 - **By name first**: a destination with a name (DNS answer or TLS SNI) is matched by name. A learned entry's addresses only stand in for sessions without a name, and addresses on shared infrastructure (CDNs, cloud front ends) are never learned: `gist.githubusercontent.com` does not pass because `raw.githubusercontent.com`, on the same Fastly addresses, is in the whitelist. Unnamed traffic to shared infrastructure (connections opened before the capture started, for instance) is learned by network (AS) for unnamed sessions only.
 
@@ -1529,7 +1535,21 @@ Mode: LEARNING (iteration 4, 2/3 consecutive runs without a new endpoint, 42 end
 Mode: ENFORCING (3 consecutive runs saw nothing new; 44 endpoints). A new endpoint fails this job and is not learned.
 ```
 
-The teardown reports what it checked, and writes the same to the job summary:
+The teardown first says what it checks, then how the daemon's session list was read. With edamame_posture 2.3.5 and later:
+
+```
+Checking this job's traffic since 2026-12-06T08:12:31Z against the whitelist. With edamame_posture 2.3.5 and later the daemon refreshes its session list first, which can take up to about three minutes.
+The daemon refreshed its session list for this check (the call took 4s): the answer holds the traffic the capture had received by 2026-12-06T08:41:07.123456Z.
+```
+
+With an older daemon, the same first line, then one of:
+
+```
+The daemon's session list changed after 35s; checking that answer.
+The daemon's session list did not change within 70s; checking it as it stands.
+```
+
+It then reports what it checked, and writes the same to the job summary:
 
 ```
 === Auto-whitelist (edamame-auto-whitelist-ubuntu-latest-linux-x64) ===
@@ -1544,6 +1564,19 @@ Result: VIOLATION. The endpoints above are not learned; the job fails at the end
 
 1. Review the endpoints listed in the job log and the job summary. An unexpected endpoint can be a compromised dependency or build step.
 2. If it is legitimate, promote it once (`promote_exceptions`, above), or delete the artifact to learn the pool's whitelist again.
+
+**Problem**: The job fails with `this job's traffic could not be checked against the whitelist`
+
+- The daemon refused the check, and the message gives its reason. Nothing is certified, nothing is learned, and the run does not count toward stability.
+- `capture is not running`: the daemon was started without packet capture, or the capture stopped. Set `network_scan: true` (or `packet_capture: true`) in the setup invocation.
+- The capture was started, stopped or restarted, or its sessions were cleared or its filter changed, while the check ran, or the session list could not be refreshed: rerun the job. Where the reason says `run the check again`, that is a rerun of the job: the action checks once, at the teardown.
+- `demo mode`, or a session filter that keeps local traffic only: the daemon is not in a state to check a job's egress traffic. Turn demo mode off, or set the session filter to global or all, on the runner.
+- `the daemon's answer could not be read`: the daemon answered a success without the number of sessions checked or the list of those outside the whitelist, so nothing was shown to conform. Rerun the job; if it happens again, update edamame_posture on the runner.
+
+**Problem**: The teardown warns that the job's setup was 2 hours or more before the check
+
+- The daemon's session list keeps a session for about 2 hours after its last packet, whether or not it is in the whitelist, and a host past 100,000 sessions drops some earlier. The traffic of the job that ended more than 2 hours before the check may therefore not have been checked (enforcing run) or learned (learning run). The verdict covers the sessions the daemon still held.
+- To be sure the whole job is checked, split it so that each job reaches its teardown within 2 hours of its setup.
 
 **Problem**: The whitelist never settles
 

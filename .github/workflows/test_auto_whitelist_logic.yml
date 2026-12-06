@@ -22,6 +22,12 @@ on:
       - 'tests/test_auto_whitelist_logic.sh'
       - '.github/workflows/test_auto_whitelist_logic.yml'
       - 'action.yml'
+  pull_request:
+    paths:
+      - 'scripts/auto_whitelist.sh'
+      - 'tests/test_auto_whitelist_logic.sh'
+      - '.github/workflows/test_auto_whitelist_logic.yml'
+      - 'action.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -73,18 +79,23 @@ jobs:
             echo "unzip is present in this image; removing it so the test proves it is not needed"
             rm -f "$(command -v unzip)"
           fi
+      # The commit the event names, as actions/checkout fetches it: on a pull
+      # request GITHUB_REF_NAME is "<number>/merge", which is no branch, and
+      # GITHUB_SHA is the pull request's merge commit.
       - name: Checkout
         shell: bash
         run: |
           git config --global --add safe.directory '*'
-          git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" src
+          git init -q src
+          git -C src -c protocol.version=2 fetch --no-tags --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" "${GITHUB_SHA}"
+          git -C src checkout -q FETCH_HEAD
       - name: Run the auto-whitelist logic tests
         shell: bash
         run: bash src/tests/test_auto_whitelist_logic.sh
 
   # A self-hosted Windows runner: the script runs under the runner's own Git
-  # Bash and PATH. Not on push: a self-hosted runner only takes trusted,
-  # deliberate runs.
+  # Bash and PATH. Not on push or pull requests: a self-hosted runner only
+  # takes trusted, deliberate runs.
   windows-self-hosted:
     name: Logic (vm-runner-windows)
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'

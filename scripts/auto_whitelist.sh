@@ -35,6 +35,13 @@ jq() { command jq "$@" | tr -d '\r'; }
 FORMAT=2
 readonly FORMAT
 
+# The session list the check reads keeps a session for about two hours after
+# its last packet, whether or not it is in the whitelist, and a host past
+# 100,000 sessions drops some earlier. A session of this job that ended more
+# than two hours before the check may therefore be in no answer of the check.
+SESSION_RETENTION_SECS=7200
+readonly SESSION_RETENTION_SECS
+
 WORK="${RUNNER_TEMP:?RUNNER_TEMP is not set}/edamame-auto-whitelist"
 CONFIG="$WORK/auto_whitelist_config.json"
 WHITELIST="$WORK/auto_whitelist.json"
@@ -76,11 +83,23 @@ sha256_of() {
 
 now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
+now_epoch() { date -u +%s; }
+
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
 is_number() { [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]; }
 
 is_integer() { [[ "$1" =~ ^[0-9]+$ ]]; }
+
+# Seconds since the epoch: digits only, and few enough for shell arithmetic.
+is_epoch() { [[ "$1" =~ ^[0-9]{1,12}$ ]]; }
+
+# An RFC 3339 time in UTC, as the daemon writes one
+# ("2026-12-06T08:41:07.123456Z").
+is_utc_time() {
+  local shape='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+]00:00)$'
+  [[ "$1" =~ $shape ]]
+}
 
 posture() {
   # EDAMAME_POSTURE_CMD may carry a prefix ("sudo -E /usr/bin/edamame_posture").
@@ -339,6 +358,24 @@ setup() {
   local endpoints
   endpoints=$(jq '[.whitelists[] | select(.name == "custom_whitelist") | .endpoints | length] | add // 0' "$WHITELIST")
 
+  # The job's setup in seconds since the epoch, beside setup_time: the
+  # teardown compares it with the clock (the two-hour limit of the check) and
+  # never has to parse the text. It is the moment setup_time names: the epoch
+  # recorded with EDAMAME_POSTURE_SETUP_TIME, or, when this step sets the time
+  # itself, the same reading of the clock (one `date`, so the two name the
+  # same second). A setup time that came without its epoch leaves it unknown
+  # (null) instead of taking the clock, which is later than the time the
+  # check starts from.
+  local setup_time="${EDAMAME_POSTURE_SETUP_TIME:-}" setup_epoch=null now
+  if [[ -z "$setup_time" ]]; then
+    now=$(date -u '+%s %Y-%m-%dT%H:%M:%SZ')
+    setup_epoch=${now%% *}
+    setup_time=${now#* }
+    is_epoch "$setup_epoch" || setup_epoch=null
+  elif is_epoch "${EDAMAME_POSTURE_SETUP_EPOCH:-}"; then
+    setup_epoch=$((10#$EDAMAME_POSTURE_SETUP_EPOCH))
+  fi
+
   jq -n \
     --argjson format "$FORMAT" \
     --arg artifact_name "$name" \
@@ -354,7 +391,8 @@ setup() {
     --arg run_id "${GITHUB_RUN_ID:-}" \
     --arg run_attempt "${GITHUB_RUN_ATTEMPT:-}" \
     --arg job "${GITHUB_JOB:-}" \
-    --arg setup_time "${EDAMAME_POSTURE_SETUP_TIME:-$(now_utc)}" \
+    --arg setup_time "$setup_time" \
+    --argjson setup_epoch "$setup_epoch" \
     --arg branch "$branch" \
     --arg workflow "${workflow_path:-${GITHUB_WORKFLOW:-}}" \
     --arg sha "$(sha256_of "$WHITELIST")" \
@@ -364,6 +402,7 @@ setup() {
       max_iterations: $max_iterations, start_mode: $start_mode, start_reason: $start_reason,
       first_run: $first_run, iteration: $iteration, stable_count: $stable_count,
       run_id: $run_id, run_attempt: $run_attempt, job: $job, setup_time: $setup_time,
+      setup_epoch: $setup_epoch,
       branch: $branch, workflow: $workflow, whitelist_sha256: $sha, source: $source}' > "$CONFIG"
 
   set_env EDAMAME_AUTO_WHITELIST_DIR "$WORK"
@@ -403,32 +442,160 @@ setup() {
 # teardown
 # ---------------------------------------------------------------------------
 
-# The daemon's session list is refreshed about once a minute, and the check
-# reads that list. A session opened in the minute before the check reaches it
-# only at the next refresh: checked earlier, it is neither reported nor
-# learned, so the last minute of a job's traffic could escape an enforcing
-# run. The check is repeated until its answer changes (a refresh landed after
-# this step began) or until a refresh period has passed without a change
-# (nothing new to take in). A refusal is not repeated.
+# The check reads the daemon's session list, and a session opened shortly
+# before the check must be in that list when it is read: checked earlier, it
+# is neither reported nor learned, so the end of a job's traffic could escape
+# an enforcing run.
+#
+# From edamame_posture 2.3.5 the daemon refreshes the list for each check: the
+# call waits for a capture pass that began after it, or refuses, and a
+# successful answer carries "checked_until" (never before the call): a packet
+# the capture had received by that time is in the answer, if the capture
+# delivers it within the about 2 s the daemon waits after taking the time.
+# Such an answer is final: one call. Repeating it would cost a capture pass
+# each time and gain nothing.
+#
+# An older daemon refreshes the list about once a minute and answers from the
+# list it has, without the key. Against it the check is repeated until its
+# answer changes (a refresh landed after this step began) or until a refresh
+# period has passed without a change (nothing new to take in).
+#
+# Which of the two answered is read from the answer, never from a version: the
+# action keeps a daemon that is already running and may hold a newer binary
+# beside it, so the version the CLI prints is not the daemon's. Only an answer
+# that is one JSON object, a success with its counts, whose "checked_until" is
+# a UTC time, counts as refreshed. Such a success with no key, or with null, a
+# number, an empty string or any other text in its place, is read as an older
+# daemon's, and the check is repeated: repeating against a daemon that did
+# refresh costs time, while a single call to a daemon that did not would let
+# the last minute of traffic through unchecked.
+#
+# The daemon's "checked_until" is never before the call arrived. An answer
+# whose time is before the second the call started was not read for this
+# call, whatever else it says, and is read as an older daemon's: the check is
+# repeated. The daemon and this step read the same host's clock, so this is a
+# check against a stale or wrong answer, not a defence against clocks that
+# disagree.
+#
+# A refusal is not repeated, and neither is an answer the teardown cannot
+# read whole (not one JSON object, or a success without a number in
+# "evaluated" and an array in "non_conforming"): the teardown refuses it at
+# once. Repeating it would only delay that refusal, and an answer after it
+# would be compared with nothing the daemon said: a readable answer of a list
+# not refreshed since would read as a change and end the repeat early.
+#
+# READABLE_SUCCESS is the jq filter, for an answer read whole (jq -s), that
+# selects it when it is one JSON object, a success with its counts.
+READABLE_SUCCESS='select(length == 1) | .[0]
+  | select(type == "object" and .success == true
+      and (.evaluated | type) == "number" and (.non_conforming | type) == "array")'
+readonly READABLE_SUCCESS
+
+# readable_counts FILE prints the counts of the answer in FILE when it is
+# such a success, and nothing otherwise.
+readable_counts() {
+  jq -c -s "$READABLE_SUCCESS | {evaluated, non_conforming}" "$1" 2>/dev/null || true
+}
+
+# refreshed_until FILE prints that time when the answer in FILE is such a
+# success, and nothing otherwise. It reads the value's JSON text, where a
+# string keeps its quotes and its escapes: only a whole UTC time passes.
+refreshed_until() {
+  local value
+  value=$(jq -c -s "$READABLE_SUCCESS | .checked_until" "$1" 2>/dev/null || true)
+  [[ "$value" == \"*\" ]] || return 0
+  value=${value#\"}
+  value=${value%\"}
+  if is_utc_time "$value"; then
+    printf '%s' "$value"
+  fi
+}
+
+# edamame_posture prints its answer on one line. After a call the daemon
+# refused (exit 2) it also prints the daemon's log on stdout, after the
+# answer, so a refusal is read from its first line: refusal_on_first_line
+# TEXT prints TEXT's first line when that line is one JSON object whose
+# success is false, and nothing otherwise. A line read this way can only
+# refuse: the check is refused, nothing is learned, and the job fails. Every
+# other answer, a success above all, is still read whole, so a success
+# followed by anything else is not read as a success.
+refusal_on_first_line() {
+  local line=""
+  IFS= read -r line <<< "$1" || true
+  line=${line%$'\r'}
+  if printf '%s\n' "$line" | jq -e -s 'length == 1 and (.[0] | type == "object" and .success == false)' >/dev/null 2>&1; then
+    printf '%s' "$line"
+  fi
+}
+
+# not_before TIME START: TIME is not before the second START names, both UTC
+# times in the shape is_utc_time accepts. They are compared to the second, as
+# the 14 digits YYYYMMDDHHMMSS (a number, in any locale). A time that cannot
+# be read is before.
+not_before() {
+  { is_utc_time "$1" && is_utc_time "$2"; } || return 1
+  local time="${1:0:19}" start="${2:0:19}"
+  time=${time//[!0-9]/}
+  start=${start//[!0-9]/}
+  ((10#$time >= 10#$start))
+}
+
 # Writes the last answer to CHECK_OUT and its exit status to CHECK_RC; runs in
 # the main shell so a failure is never lost in a command substitution.
 check_after_refresh() {
-  local since="$1" first current waited=0 rc=0
+  local since="$1" first current checked_until waited=0 rc=0
+  local started called took slow=0
   local period="${AW_REFRESH_WAIT_SECS:-70}" interval="${AW_REFRESH_POLL_SECS:-5}"
   is_integer "$period" || period=70
   { is_integer "$interval" && ((interval > 0)); } || interval=5
+  # Against a daemon that refreshes its list for the check, the call can take
+  # minutes before it prints anything: say what is under way first.
+  log "Checking this job's traffic since $since against the whitelist. With edamame_posture 2.3.5 and later the daemon refreshes its session list first, which can take up to about three minutes."
+  started=$(now_utc)
+  called=$(now_epoch)
   posture evaluate-custom-whitelists-from-file "$WHITELIST" --since "$since" --json > "$CHECK_OUT" 2>"$WORK/check_error.txt" || rc=$?
+  took=$(($(now_epoch) - called))
   CHECK_RC=$rc
-  first=$(jq -c 'select(type == "object" and .success == true) | {evaluated, non_conforming}' "$CHECK_OUT" 2>/dev/null || true)
+  first=$(readable_counts "$CHECK_OUT")
   [[ -n "$first" ]] || return 0
+  checked_until=$(refreshed_until "$CHECK_OUT")
+  if [[ -n "$checked_until" ]] && ! not_before "$checked_until" "$started"; then
+    log "The daemon's answer holds the traffic the capture had received by $checked_until, before this call started at $started: it was not read for this call, and the check is repeated."
+    checked_until=""
+  fi
+  if [[ -n "$checked_until" ]]; then
+    log "The daemon refreshed its session list for this check (the call took ${took}s): the answer holds the traffic the capture had received by $checked_until."
+    return 0
+  fi
+  # The period is time on the clock: the sleeps, and the time the repeated
+  # calls took, so a daemon whose calls are slow cannot stretch the repeat to
+  # the period plus the length of every call. The clock is read to the
+  # second (date +%s), and a call of a few hundred milliseconds reads as one
+  # second when the second changes while it runs: one second is taken off
+  # each reading. What is counted is then never more than what passed (a
+  # step of the host's clock aside), so the repeat never ends early, and
+  # against a daemon that answers at once it is the sleeps alone, as before.
+  # A call's time is added when the next call starts: the repeat ends only
+  # after a call that started a full period after the first answer, as it
+  # did before, so that call reads a list the daemon refreshed after the
+  # first answer even when its calls are slow. At worst the repeat lasts the
+  # period, one wait and two calls, plus what is not counted (under two
+  # seconds a call, and the work between calls); a call that never returns
+  # is bounded by nothing here.
   while ((waited < period)); do
     sleep "$interval"
-    waited=$((waited + interval))
+    waited=$((waited + interval + slow))
     rc=0
+    called=$(now_epoch)
     posture evaluate-custom-whitelists-from-file "$WHITELIST" --since "$since" --json > "$WORK/auto_whitelist_check_next.json" 2>"$WORK/check_error.txt" || rc=$?
+    took=$(($(now_epoch) - called))
+    slow=0
+    if ((took > 1)); then
+      slow=$((took - 1))
+    fi
     mv -f "$WORK/auto_whitelist_check_next.json" "$CHECK_OUT"
     CHECK_RC=$rc
-    current=$(jq -c 'select(type == "object" and .success == true) | {evaluated, non_conforming}' "$CHECK_OUT" 2>/dev/null || true)
+    current=$(readable_counts "$CHECK_OUT")
     if [[ "$current" != "$first" ]]; then
       log "The daemon's session list changed after ${waited}s; checking that answer."
       return 0
@@ -460,26 +627,49 @@ teardown() {
   threshold=$(jq -r '.stability_threshold' "$CONFIG")
   since=$(jq -r '.setup_time' "$CONFIG")
   first_run=$(jq -r '.first_run' "$CONFIG")
+  # The setup writes a number, or null when the moment is unknown; anything
+  # else reads as unknown too.
+  local setup_epoch
+  setup_epoch=$(jq -r '.setup_epoch | numbers' "$CONFIG")
   local promote="${AW_PROMOTE:-false}"
 
   # 1. Check this job's traffic against the whitelist it started from, once
   #    the daemon has taken in the last of it.
-  local check rc=0
+  local check rc=0 checked_at refusal
   check_after_refresh "$since"
+  checked_at=$(now_epoch)
   check=$(cat "$CHECK_OUT")
+  refusal=$(refusal_on_first_line "$check")
+  if [[ -n "$refusal" ]]; then
+    check=$refusal
+  fi
   rc=$CHECK_RC
   if ! printf '%s' "$check" | jq -e 'type == "object" and has("success")' >/dev/null 2>&1; then
     cat "$WORK/check_error.txt" >&2 || true
     fail "auto_whitelist: the posture CLI did not check the traffic (exit $rc). This action needs edamame_posture >= 2.0.3 (evaluate-custom-whitelists-from-file)."
   fi
 
-  local verdict evaluated=0 non_conforming='[]' error=""
-  if [[ "$(printf '%s' "$check" | jq -r '.success')" != "true" ]]; then
+  # A refusal is read from its first line (refusal_on_first_line). Any other
+  # answer is read whole, as check_after_refresh reads it: one JSON
+  # document, whose success is the JSON value true (the text "true" is no
+  # success). A success certifies only what it says: without a number of
+  # sessions checked and a list of those not in the whitelist, nothing was
+  # shown to conform, and the check counts as refused (never as zero sessions
+  # and an empty list).
+  local verdict evaluated=0 non_conforming='[]' error="" documents
+  documents=$(printf '%s' "$check" | jq -s 'length')
+  if [[ "$documents" != "1" ]]; then
+    error="the daemon's answer could not be read: it holds $documents JSON documents, not one"
+    verdict=refused
+  elif [[ "$(printf '%s' "$check" | jq -c '.success')" != "true" ]]; then
     error=$(printf '%s' "$check" | jq -r '.error // "unknown error"')
     verdict=refused
+  elif ! printf '%s' "$check" | jq -e '(.evaluated | type) == "number" and (.non_conforming | type) == "array"' >/dev/null 2>&1; then
+    error="the daemon's answer could not be read: it reports a success without the number of sessions checked and the list of those not in the whitelist"
+    verdict=refused
   else
-    evaluated=$(printf '%s' "$check" | jq -r '.evaluated // 0')
-    non_conforming=$(printf '%s' "$check" | jq -c '.non_conforming // []')
+    evaluated=$(printf '%s' "$check" | jq -r '.evaluated')
+    non_conforming=$(printf '%s' "$check" | jq -c '.non_conforming')
   fi
   local exceptions
   exceptions=$(printf '%s' "$non_conforming" | jq 'length')
@@ -502,19 +692,59 @@ teardown() {
     fi
   fi
 
+  # The check covers the sessions the daemon still holds, and the daemon can
+  # drop a session two hours after its last packet (SESSION_RETENTION_SECS
+  # above). When this job's setup is further back than that, the sessions
+  # that ended more than two hours before the check may be in no answer: not
+  # checked in an enforcing run, not learned in a learning one. The report
+  # says so; the verdict stays as computed. Exactly two hours counts: both
+  # moments are read to the second (the setup's epoch names the second
+  # setup_time names, and the check's is read after its answer), so two
+  # readings exactly two hours apart can hold a session that ended more than
+  # two hours before the daemon read its list. A config without the setup's
+  # epoch (a setup time that came without one) is read as unknown, and
+  # nothing is said. Neither after a refusal, which already says that
+  # nothing was checked.
+  local past_retention="" age
+  if [[ "$verdict" != "refused" ]] && is_epoch "$setup_epoch" && is_epoch "$checked_at"; then
+    age=$((10#$checked_at - 10#$setup_epoch))
+    if ((age >= SESSION_RETENTION_SECS)); then
+      past_retention=$age
+    fi
+  fi
+
   local added='[]' added_count=0 total_after
   if [[ "$learn" == "true" ]]; then
-    local augment
+    # The learning call is read as the check is: a refusal from its first
+    # line, any other answer whole: one JSON object, a success that carries
+    # the learned whitelist and the list of what it added, or the run fails
+    # before anything is written.
+    local augment reason documents
     rc=0
     augment=$(posture augment-custom-whitelists-from-file "$WHITELIST" --since "$since" 2>"$WORK/augment_error.txt") || rc=$?
-    if ! printf '%s' "$augment" | jq -e '.success == true and (.whitelist | type == "object")' >/dev/null 2>&1; then
+    refusal=$(refusal_on_first_line "$augment")
+    if [[ -n "$refusal" ]]; then
+      augment=$refusal
+    fi
+    if ! printf '%s' "$augment" | jq -e -s 'length == 1 and (.[0] | type == "object" and .success == true
+        and (.whitelist | type == "object") and (.added | type == "array"))' >/dev/null 2>&1; then
       cat "$WORK/augment_error.txt" >&2 || true
-      fail "auto_whitelist: learning from this job's traffic failed (exit $rc): $(printf '%s' "$augment" | jq -r '.error // empty' 2>/dev/null)"
+      documents=$(printf '%s' "$augment" | jq -s 'length' 2>/dev/null || true)
+      if is_integer "$documents" && ((documents > 1)); then
+        reason="the daemon's answer could not be read: it holds $documents JSON documents, not one"
+      elif [[ -n "$augment" ]] && ! is_integer "$documents"; then
+        reason="the daemon's answer could not be read: it holds text that is not JSON"
+      elif printf '%s' "$augment" | jq -e -s 'length == 1 and (.[0] | type == "object" and .success == true)' >/dev/null 2>&1; then
+        reason="the daemon's answer could not be read: it reports a success without the learned whitelist and the list of endpoints added"
+      else
+        reason=$(printf '%s' "$augment" | jq -r -s 'if length == 1 and (.[0] | type == "object") then .[0].error // empty else empty end' 2>/dev/null || true)
+      fi
+      fail "auto_whitelist: learning from this job's traffic failed (exit $rc): $reason"
     fi
     printf '%s' "$augment" | jq '.whitelist' > "$WHITELIST.new"
     validate_whitelist_file "$WHITELIST.new" || fail "auto_whitelist: the learned whitelist has no custom_whitelist"
     mv "$WHITELIST.new" "$WHITELIST"
-    added=$(printf '%s' "$augment" | jq -c '.added // []')
+    added=$(printf '%s' "$augment" | jq -c '.added')
     added_count=$(printf '%s' "$added" | jq 'length')
   fi
   printf '%s\n' "$added" | jq '.' > "$ADDED"
@@ -522,15 +752,18 @@ teardown() {
   total_after=$(jq '[.whitelists[] | select(.name == "custom_whitelist") | .endpoints | length] | add // 0' "$WHITELIST")
 
   # 3. Counters. A refused check counts nothing. A learning run is stable when
-  #    it saw nothing the whitelist did not already allow (or, with a
-  #    threshold, when what it added stays under it); enforcing runs keep
-  #    their count.
+  #    the check saw nothing the whitelist did not already allow and the
+  #    learning call added nothing (or, with a threshold, when what it added
+  #    stays under it); enforcing runs keep their count. The two calls each
+  #    read the daemon's session list, and a daemon that refreshes the list
+  #    for each call reads it twice: an endpoint only the learning call saw
+  #    is new in this run all the same.
   local run_stable=false next_mode next_reason
   if [[ "$verdict" != "refused" ]]; then
     iteration=$((iteration + 1))
     if [[ "$verdict" == "learning" ]]; then
       if [[ "$first_run" != "true" ]]; then
-        if ((exceptions == 0)); then
+        if ((exceptions == 0 && added_count == 0)); then
           run_stable=true
         elif ((total_after > 0)) && jq -en --argjson added "$added_count" --argjson total "$total_after" --argjson threshold "$threshold" \
           '$threshold > 0 and ($added * 100 / $total) <= $threshold' >/dev/null; then
@@ -612,11 +845,16 @@ teardown() {
     set_env AUTO_WHITELIST_UPLOAD true
   fi
 
-  report "$name"
+  report "$name" "$past_retention"
 }
 
+# "2 h 13 min" for a number of seconds.
+hours_minutes() { printf '%s h %s min' "$(($1 / 3600))" "$((($1 % 3600) / 60))"; }
+
+# report NAME [SECONDS]: SECONDS is how long before the check this job's
+# setup was, given only when that is longer than the daemon keeps a session.
 report() {
-  local name="$1"
+  local name="$1" past_retention="${2:-}"
   local verdict start_mode evaluated exceptions added_count next_mode next_reason stable_count iteration endpoints
   verdict=$(jq -r '.verdict' "$VERDICT")
   start_mode=$(jq -r '.start_mode' "$VERDICT")
@@ -634,6 +872,9 @@ report() {
   log "Started: $start_mode. Egress sessions checked: $evaluated. Not in the whitelist: $exceptions."
   if ((exceptions > 0)); then
     jq -r '.non_conforming[] | "  \(.protocol) \(.dst_domain // "(no name)") \(.dst_ip):\(.dst_port) process=\(.process // "?") AS\(.as_number // "?") \(.as_owner // "")"' "$VERDICT"
+  fi
+  if [[ -n "$past_retention" ]]; then
+    warn "auto_whitelist: this job's setup was $(hours_minutes "$past_retention") before the check. The traffic of this job that ended more than 2 hours before the check may not have been checked or learned: the daemon's session list keeps a session for about 2 hours after its last packet, whether or not it is in the whitelist, and a host past 100,000 sessions drops some earlier. The result covers the sessions the daemon still held."
   fi
   case "$verdict" in
     conforming) log "Result: conforming. Nothing learned." ;;
@@ -664,6 +905,10 @@ report() {
   summary ""
   summary "Artifact \`$name\`, started **$start_mode**, iteration $iteration, $stable_count consecutive runs without a new endpoint, $endpoints endpoints. Next run: **$next_mode**."
   summary ""
+  if [[ -n "$past_retention" ]]; then
+    summary "This job's setup was $(hours_minutes "$past_retention") before the check. The traffic of this job that ended more than 2 hours before the check may not have been checked or learned: the daemon's session list keeps a session for about 2 hours after its last packet, whether or not it is in the whitelist, and a host past 100,000 sessions drops some earlier. The result covers the sessions the daemon still held."
+    summary ""
+  fi
   if ((exceptions > 0)); then
     summary "| Protocol | Destination | Address | Process | Network |"
     summary "|---|---|---|---|---|"
