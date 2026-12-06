@@ -12,6 +12,8 @@ README "Pinning" section.
 
 ## [Unreleased]
 
+## [1.2.8] - 2026-12-06
+
 ### Added
 
 - `auto_whitelist`: a job whose setup is 2 hours or more before the teardown
