@@ -24,7 +24,18 @@ README "Pinning" section.
   warning. The setup also exports `EDAMAME_POSTURE_SETUP_EPOCH`, the job's
   setup time in seconds since the epoch.
 
+### Changed
+
+- The attack pattern gate now reads the findings before the auto-whitelist
+  and custom whitelist steps, so it is not affected by what those steps make
+  the daemon re-read; a gate failure still fails the job after the
+  auto-whitelist check, and the steps in between run as before.
+
 ### Fixed
+
+- `display_logs`: the daemon's logs are now collected when an earlier step
+  of the same invocation failed, the attack-pattern gate included, which is
+  the case the README recommends the input for. The step was skipped there.
 
 - `auto_whitelist`: the teardown check now covers the last minute of a job's
   traffic. A daemon before edamame_posture 2.3.5 refreshes its session list

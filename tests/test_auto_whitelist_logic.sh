@@ -1406,6 +1406,62 @@ scenario_action_records_the_setup_epoch() {
   finish_case action_records_the_setup_epoch
 }
 
+# step_index NAME: the position of the step NAME among action.yml's steps,
+# or 0 when there is none.
+step_index() {
+  awk -v name="$1" '
+    /^    - name: / { n++; line = $0; sub(/\r$/, "", line); sub(/^    - name: /, "", line)
+                      if (line == name) { print n; found = 1; exit } }
+    END { if (!found) print 0 }
+  ' "$ROOT/action.yml"
+}
+
+# step_block NAME: the lines of the step NAME, up to the next step.
+step_block() {
+  awk -v name="$1" '
+    { line = $0; sub(/\r$/, "", line) }
+    line ~ /^    - name: / { if (inside) exit; inside = (line == "    - name: " name) }
+    inside { print line }
+  ' "$ROOT/action.yml"
+}
+
+# The attack pattern gate reads the findings before any step that can make
+# the daemon read its session list again in full, and its trace steps stay
+# with it. Its failure does not stop the steps after it: the job fails right
+# after the auto-whitelist check, so what runs after a gate failure is what
+# ran when the gate came after that check.
+scenario_attack_pattern_gate_reads_before_the_full_reads() {
+  begin attack_pattern_gate_reads_before_the_full_reads
+  local gate="Dump attack pattern findings if requested" name at gate_at check_at fail_at
+  gate_at=$(step_index "$gate")
+  check "the gate is a step" between "$gate_at" 1 1000
+  for name in "Set up the auto-whitelist" "Apply custom whitelists if provided" \
+    "Augment existing custom whitelists if requested" \
+    "Create custom whitelists from network sessions if requested" \
+    "Check and learn the auto-whitelist"; do
+    at=$(step_index "$name")
+    check "$name: a step" between "$at" 1 1000
+    check "$name: after the gate" between "$at" $((gate_at + 1)) 1000
+  done
+  for name in "Dump attack pattern debug trace if requested" "Upload attack pattern debug trace artifact"; do
+    at=$(step_index "$name")
+    check "$name: with the gate" between "$at" $((gate_at + 1)) $((gate_at + 2))
+  done
+  check "the gate has an id" eq "$(step_block "$gate" | grep -cxF '      id: attack_pattern_gate')" 1
+  check "the gate does not stop the steps after it" eq "$(step_block "$gate" | grep -cxF '      continue-on-error: true')" 1
+  check_at=$(step_index "Check and learn the auto-whitelist")
+  fail_at=$(step_index "Fail on attack pattern findings")
+  check "the gate's failure fails the job right after the auto-whitelist check" eq "$fail_at" $((check_at + 1))
+  check "on the gate's outcome" eq "$(step_block "Fail on attack pattern findings" \
+    | grep -cxF "      if: \${{ steps.attack_pattern_gate.outcome == 'failure' }}")" 1
+  check "and fails" eq "$(step_block "Fail on attack pattern findings" | grep -cxF '        exit 1')" 1
+  # The one whitelist step before the gate sets the job's whitelist at setup:
+  # it stays out of any call that asks for the gate.
+  check "the job's whitelist is not set in the gate's call" eq "$(step_block "Apply this job's whitelist" \
+    | grep -cxF "        (inputs.dump_attack_pattern_findings || inputs.dump_vulnerability_findings) != 'true' &&")" 1
+  finish_case attack_pattern_gate_reads_before_the_full_reads
+}
+
 # A success the script cannot read whole certifies nothing: without a number
 # in "evaluated", or without an array in "non_conforming", the job fails as
 # on a refusal, with or without "checked_until". So does a learning call
@@ -2001,6 +2057,7 @@ ALL_SCENARIOS=(
   learning_refusal_followed_by_the_daemon_log_says_why
   refusal_followed_by_log_text_is_read_from_its_first_line
   success_followed_by_log_text_is_not_a_success
+  attack_pattern_gate_reads_before_the_full_reads
 )
 
 command -v jq >/dev/null 2>&1 || { echo "jq is required"; exit 2; }
