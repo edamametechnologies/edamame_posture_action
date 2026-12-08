@@ -12,6 +12,14 @@
 
 set -uo pipefail
 
+# A job that ran this action before the tests (the self-hosted legs set up
+# EDAMAME Posture first) inherits what the action exported to GITHUB_ENV, such
+# as EDAMAME_POSTURE_SETUP_EPOCH. Each case sets the variables it needs; none
+# may come from the job.
+while IFS= read -r inherited; do
+  unset "$inherited"
+done < <(compgen -e | grep -E '^(EDAMAME_|AUTO_WHITELIST_|AW_)' || true)
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$ROOT/scripts/auto_whitelist.sh"
 BASE_TMP="$(mktemp -d)"
