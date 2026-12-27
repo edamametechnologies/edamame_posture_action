@@ -1,5 +1,10 @@
 name: Test Cancel on Violation
 
+# The posture under test in the run's title: the release pipeline finds the
+# run it dispatched by it. Other runs keep the title GitHub gives them (an
+# empty run-name falls back to it).
+run-name: ${{ inputs.posture_version && format('{0} [posture_version={1}]', github.workflow, inputs.posture_version) || '' }}
+
 # Verifies that cancel_on_violation executes the configured cancellation hook
 # when a whitelist violation is observed. The hook records local evidence instead
 # of calling the GitHub Actions API, which is blocked from hosted runners by the
@@ -7,6 +12,11 @@ name: Test Cancel on Violation
 
 on:
   workflow_dispatch:
+    inputs:
+      posture_version:
+        description: "edamame_posture release the action installs (X.Y.Z; default: the latest published). The release pipeline passes the version it built, still a prerelease"
+        type: string
+        default: ""
   push:
     branches:
       - 'dev'
@@ -22,6 +32,13 @@ concurrency:
 permissions:
   contents: read
 
+# The posture_version dispatch input, read by the action (its
+# edamame_posture_version input falls back to EDAMAME_ACTION_POSTURE_VERSION) and by
+# scripts/posture_release_ref.sh; empty on push and schedule: the latest
+# published release.
+env:
+  EDAMAME_ACTION_POSTURE_VERSION: ${{ inputs.posture_version }}
+
 jobs:
   verify-cancellation-hook:
     name: Verify cancellation hook (${{ matrix.mode }})
@@ -35,7 +52,9 @@ jobs:
           - disconnected
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup EDAMAME Posture with cancel_on_violation (connected)
         if: matrix.mode == 'connected'
@@ -67,7 +86,7 @@ jobs:
       - name: Replace cancellation hook with local recorder
         run: |
           set -euo pipefail
-          marker="${RUNNER_TEMP:-/tmp}/cancel_hook_${{ matrix.mode }}_${{ github.run_id }}.log"
+          marker="${RUNNER_TEMP:-/tmp}/cancel_hook_${MATRIX_MODE}_${GITHUB_RUN_ID}.log"
           runner_script="$HOME/cancel_pipeline.sh"
           root_script="/root/cancel_pipeline.sh"
           script_template="${RUNNER_TEMP:-/tmp}/cancel_pipeline_recorder.sh"
@@ -78,8 +97,8 @@ jobs:
           marker="$marker"
           {
             echo "HOOK_CALLED=1"
-            echo "MODE=${{ matrix.mode }}"
-            echo "RUN_ID=${{ github.run_id }}"
+            echo "MODE=${MATRIX_MODE}"
+            echo "RUN_ID=${GITHUB_RUN_ID}"
             echo "REASON=\${1:-}"
             date -u '+TIMESTAMP=%Y-%m-%dT%H:%M:%SZ'
           } >> "\$marker"
@@ -98,6 +117,8 @@ jobs:
           } >> "$GITHUB_ENV"
           ls -la "$runner_script"
           sudo ls -la "$root_script"
+        env:
+          MATRIX_MODE: ${{ matrix.mode }}
 
       - name: Generate violation and wait for hook
         run: |
@@ -131,7 +152,7 @@ jobs:
 
       - name: Upload cancellation hook evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cancel-on-violation-${{ matrix.mode }}-${{ github.run_id }}
           path: |
@@ -142,7 +163,7 @@ jobs:
     name: Slack alert
     needs: [verify-cancellation-hook]
     if: always() && github.event_name != 'pull_request'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:

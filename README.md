@@ -70,7 +70,7 @@ jobs:
 - `edamame_user`, `edamame_domain`, `edamame_pin`, `edamame_id`: Connected-mode credentials (recommended for artifact access and auto-whitelist).
 - `network_scan` / `packet_capture`: Enable monitoring and capture (set both to `true` for full visibility).
 - `auto_remediate`: Apply safe fixes before your build.
-- `whitelist`: Named list to enforce (`github_ubuntu`, `github_macos`, `github_windows`, `github`, `builder`, `edamame`); an unknown name fails the setup.
+- `whitelist`: Named list to enforce (`github_ubuntu`, `github_macos`, `github_windows`, `github`, `builder`, `edamame`); an unknown name fails the setup; a custom whitelist applies in its place.
 - `auto_whitelist`: Learn the runner pool's egress whitelist across runs, then enforce it (a new endpoint fails the job).
 - `dump_sessions_log` + `exit_on_*`: Fail the workflow on violations at teardown.
 - `vulnerability_detection` + `dump_vulnerability_findings`: Start the runtime CVE-style detector and fail later if active findings exist.
@@ -147,11 +147,15 @@ On a self-hosted runner that keeps its posture daemon between jobs, the daemon's
 - If the detector already reported a finding first seen during the setup itself, the findings present at setup are not trusted as older ones (a finding from the setup window is not an earlier job's), and the gate falls back to counting every active finding unless nothing was first seen since the setup.
 - On a fresh runner (GitHub-hosted, ephemeral), nothing predates the setup, so every finding counts as before.
 
-The detector's liveness checks (detector off or stalled, adjudication withheld) are never scoped: they fail the gate whatever the age of the findings. The live cancellation that `cancel_on_violation` enables runs in the daemon and still counts every active finding.
+The detector's liveness checks (detector off or stalled, adjudication withheld) are never scoped: they fail the gate whatever the age of the findings.
+
+The session gates (`exit_on_whitelist_exceptions`, `exit_on_blacklisted_sessions`, `exit_on_anomalous_sessions`, with `dump_sessions_log`) are scoped to the job as well when the installed edamame_posture accepts `get-sessions --since` (2.3.5 and later): the action passes `--since "$EDAMAME_POSTURE_SETUP_TIME"`, and a session fails a gate only when its last activity is at or after the setup. A session that started before the setup and is still active counts, and so does a session without a readable last activity. The older sessions the daemon still holds are printed as warnings; nothing is dismissed. With an older edamame_posture every session the daemon holds counts. On a runner whose daemon outlives jobs, make the action's setup invocation the job's first step: traffic of the steps before it is outside the session gates' scope.
+
+The live cancellation that `cancel_on_violation` enables runs in the daemon. Its attack pattern check counts the findings first seen since the setup time the daemon inherited (`EDAMAME_POSTURE_SETUP_TIME`, when this job's setup started it), otherwise since the daemon's own start; a daemon an earlier job left running keeps that earlier start. Its whitelist and blacklist checks are not scoped to a job: they count every session the daemon holds, which covers everything it captured since it started. On a runner whose daemon outlives jobs, a session an earlier job left (a blacklisted one, for instance) still counts in a later job's live checks.
 
 ## Daemon log collection
 
-When `display_logs: true` is set, the action dumps every EDAMAME daemon log file (`/var/log/edamame/edamame_*_<pid>.YYYY-MM-DD` on Linux/macOS, the binary's parent directory on Windows) into the job log AND copies the same files to a stable directory under `$RUNNER_TEMP`. The directory path is exported as the `EDAMAME_DAEMON_LOGS_PATH` env var so a downstream step can hand it to `actions/upload-artifact` without having to recompute paths or trust the daemon's PID.
+When `display_logs: true` is set, the action dumps every EDAMAME daemon log file (`/var/log/edamame/edamame_*_<pid>.YYYY-MM-DD` on Linux/macOS, the binary's parent directory on Windows) into the job log AND keeps a copy of each under a stable directory in `$RUNNER_TEMP`. Both go through the action's log sanitizer, which needs Python 3.8 or later on the runner (GitHub-hosted runners have it; the image of a container job may not). The directory path is exported as the `EDAMAME_DAEMON_LOGS_PATH` env var so a downstream step can hand it to `actions/upload-artifact` without having to recompute paths or trust the daemon's PID.
 
 Pattern:
 
@@ -174,7 +178,9 @@ Pattern:
 
 Notes:
 - The action pre-creates `/var/log/edamame` with mode `1777` on Unix runners, so both the root daemon and non-`sudo` CLI invocations can write their PID-suffixed log files without "Permission denied" warnings.
-- Each file is tail-capped at 2 MB in the job log to keep the run page responsive; the raw file in `EDAMAME_DAEMON_LOGS_PATH` is uncapped.
+- Each file is tail-capped at 2 MB in the job log to keep the run page responsive; the copy in `EDAMAME_DAEMON_LOGS_PATH` is uncapped.
+- Without Python 3.8 or later the job log names each file with its size instead of printing it, the step warns, and the directory in `EDAMAME_DAEMON_LOGS_PATH` is left empty.
+- What the job log shows of the daemon's log files, and of the posture CLI's output in the action's steps, its errors included, passes through a filter: `##[` becomes `## [`, a `::` at the start of a line or after leading blanks becomes `: :`, and a NUL byte becomes `?`; a last line without a new line gains one. What a gate prints is shown line by line, as the command prints it. The files the gates read and the exit codes are unchanged, and the copies in `EDAMAME_DAEMON_LOGS_PATH` do not pass through this filter.
 - If no daemon ever started in this job (e.g. the action only ran in `stop` or dump mode and the daemon was never up), the directory exists but may be empty -- `if-no-files-found: ignore` keeps that from failing the upload.
 
 ## Installation Behavior
@@ -283,29 +289,32 @@ The action sets `EDAMAME_POSTURE_CMD` based on the installation method and envir
 - `skip_remediations`: Remediations to skip (comma-separated) (default: `remote login enabled,remote desktop enabled,local firewall disabled,automatic login enabled`)  
 - `network_scan`: Scan the local network for critical devices (default: false)  
 - `packet_capture`: Capture network traffic (`auto` mirrors `network_scan`; set to `true`/`false` to override)  
-- `check_whitelist`: When `true`, enforce whitelist conformance during network capture (requires `whitelist` to be set) (default: false)  
+- `check_whitelist`: When `true`, turn on the daemon's live whitelist check, which `cancel_on_violation` acts on during capture. The check reads the whitelist the daemon has loaded at each check: the `whitelist` input's, or a custom whitelist or the auto-whitelist loaded later. With edamame_posture 2.3.5 and later it needs no `whitelist` name (with none loaded there is nothing to check, and the setup warns when the call loads no whitelist at all: no `whitelist`, no `auto_whitelist`, no custom whitelist file loaded, which includes a create run, since it only writes its file); an older daemon does not start with `check_whitelist` and no `whitelist`. Setting `whitelist` turns the check on by itself; once a custom whitelist is loaded, the check reads the custom whitelist (see [Combining with Default Whitelists](#combining-with-default-whitelists)) (default: false)  
 - `check_blacklist`: When `true`, fail if blacklisted sessions are observed during capture (default: true)  
 - `check_anomalous`: Deprecated for live enforcement; live cancellation now uses vulnerability findings when `vulnerability_detection` and `exit_on_vulnerability_findings` are enabled (default: true)
-- `cancel_on_violation`: When `true`, attempt to cancel the current CI pipeline if violations are detected during capture (default: false)  
+- `cancel_on_violation`: When `true`, attempt to cancel the current CI pipeline if violations are detected during capture (default: false). With `packet_capture` and edamame_posture 2.3.5 and later, a stop of the capture the daemon was running cancels too: once the capture has been seen running, a check that finds it stopped and no longer wanted (an operator's `stop_capture`, agentic protection turned off, a managed policy) cancels at once, and so does a check that finds it not running but still wanted (a start or restart of it failed; the cancel line says the capture could not be restarted). A capture restart under way or one that worked (an interface change, a whitelist, blacklist or filter change), the action's own steps and teardown, and a capture that never started do not. A capture that dies under the daemon is seen when the daemon reconciles its capture: a failed start then cancels, one that works does not.  
 - `cancel_pipeline_script`: Path to custom cancellation script (default: `$HOME/cancel_pipeline.sh`). Script receives violation reason as first argument. See Pipeline Cancellation section for details.
 - `disconnected_mode`: Start EDAMAME Posture in disconnected mode without requiring domain authentication (default: false)
 - `dump_sessions_log`: Dump sessions log (default: false)  
 - `checkout`: Checkout the repo through the git CLI (default: false)  
-- `checkout_submodules`: Checkout git submodules (default: false)  
-- `persist_credentials`: With `checkout`, keep the token in the `origin` remote URL for later git commands of the job (`true`) or remove it once the checkout is done, leaving no credential in `.git/config` (`false`) (default: true)  
+- `checkout_submodules`: Checkout git submodules (default: false). Submodules of the repository's owner on this server (`https://github.com/<owner>/...`) are fetched with `token`, through the action's credential helper; the runner account's and the system's own helpers are neither asked nor told for them. Every other submodule (another owner's on this server, or one on another host) is fetched with the runner account's own git configuration, its rewrites and its credential helpers, as in v1.2.8: a private submodule of another owner needs credentials of the account's own (a helper, or a deploy key behind an ssh rewrite). GitHub-hosted runners have none: there, set `checkout_submodules: false` and check such a submodule out in a step of your own, with a token that can read it (a fine-grained PAT and a GitHub App installation token each read the repositories of one owner). One exception for the owner's submodules: when the account's configuration rewrites the owner's URL (`https://github.com/<owner>/`) to an http(s) URL with a user part, that rewrite is not applied to them; they are fetched with `token` instead. `github.token` cannot read another private repository: pass a `token` that can read the owner's private submodules (a fine-grained PAT or a GitHub App token of that owner, with contents read) and drop the rewrite. Rewrites to ssh (a deploy key) and to a URL without a user part apply as before. Still applied: a rewrite of the owner's URL itself or of one submodule's URL (git takes the account's at equal length), and one for a submodule of another owner or server; prefer a credential helper of the account's for those repositories. With a git before 2.27, which cannot scope a helper to a path, the action's helper answers for every repository on this server, of any owner, and the account's own helpers for this server are not asked: `token` must then read every private submodule on the server; where the submodules belong to several owners, update git or check them out in a step of your own. Nothing is kept in a submodule: a later git command of the job inside one (a push included, which follows the account's own `pushInsteadOf`) uses the account's own rewrites and helpers.  
+- `persist_credentials`: With `checkout`, keep a credential helper in `.git/config` for later git commands of the job (`true`), or keep nothing (`false`) (default: true). The helper answers for the owner's repositories on this server (`credential.https://github.com/<owner>/.helper`; for the whole server with a git before 2.27), after an empty entry for the same key that keeps the account's own helpers out of them, with `credential.https://github.com/<owner>/.useHttpPath` true: git-lfs asks git for a credential with the repository's path only then (a `git lfs pull`, a pre-push upload, the smudge of the checkout and of the owner's submodules; the step's own git commands get the same entries). The helper reads the token from an owner-only file, `$RUNNER_TEMP/edamame-checkout-token`. A step that runs git in a Docker container of its own (`docker run -v "$GITHUB_WORKSPACE:/src" ...`, or a Docker container action) has the workspace's `.git/config` but not that file, so its git commands get no token from the helper: with `docker run`, mount the file at the same path too (`-v "$RUNNER_TEMP/edamame-checkout-token:$RUNNER_TEMP/edamame-checkout-token:ro"`; the container's user must be able to read it, as root can), or pass that step a token of its own, as a Docker container action needs. The repository's URL is rewritten to itself (`insteadOf` and `pushInsteadOf`) so that a rewrite of the server's URL in the runner account's own configuration is applied neither to its fetches nor to its pushes (an operator's own rewrite onto the repository's URL, in `.git/config`, is kept). Once the job is over the runner deletes the file and the kept helper answers nothing (the empty entry before it still keeps the account's own helpers out of the owner's repositories); on a runner that keeps its workspace, the next `checkout` of this action removes them. An operator's own helpers in `.git/config` are kept: for the owner's repositories they are inert while the action's entries follow them (the action's go in a section at the end of the file), and answer again once a run with `false` removed them; for other owners' repositories they answer as before. So are the operator's own empty entries and `useHttpPath`, but under the key that holds the action's helper, where git cannot tell the operator's from the action's. A comment the operator writes inside the action's section is removed with it (the section is written again at the end of the file). One exception: an operator's own entry under the action's very key (a `username`, say) keeps that section where it is, and the action's entries go at its end. Whenever git reads a credential helper entry after the action's in its configuration (a later section of the repository's file, a worktree's own file, or the job's `GIT_CONFIG_*` entries), it would ask that helper after the action's and hand it the token: nothing is kept then, as with `false`, and the step says so in a warning. An include there (`include.path`, or `includeIf` whatever its condition: a later branch switch can make it true) counts as a helper. Every worktree's own file is read: the main worktree's `.git/config.worktree` and each linked worktree's `.git/worktrees/<name>/config.worktree` (a linked worktree, `git worktree add`, reads the repository's `.git/config` and the action's entries with it), even while `extensions.worktreeConfig` is off, since a later `git sparse-checkout` turns it on. A helper for any URL counts too, another host's included, though git would not tell it this token; so does an earlier helper whose value holds the action's marker (`edamame-checkout-token`), or an account file that includes the workspace's own `.git/config`: refusals on the safe side. The check reads git's configuration as it stands when the step ends: a helper, an include, a `-c` or a `GIT_CONFIG_*` entry that a later step writes is not seen. A workflow that runs untrusted code after the checkout should use `persist_credentials: false`: that code can read the token file, or add a helper of its own.  
 - `wait_for_https`: Wait for https access to the repo to be granted (default: false)  
 - `wait`: Wait for a while (180 seconds) (default: false)  
 - `wait_for_api`: Wait for API access via the GitHub CLI (default: false)  
 - `wait_repository`: Repository (`owner/name`) that `wait_for_api` and `wait_for_https` probe (default: the workflow's own repository). Set it to a private or internal repository when the workflow's repository is public: see [Connected Mode and IP Allow Lists](#connected-mode-and-ip-allow-lists) (default: "")  
 - `token`: GitHub token used to checkout the repo and by the `wait_for_api` / `wait_for_https` probes; it must be able to read `wait_repository` (default: ${{ github.token }}, which can read only the workflow's own repository)  
-- `display_logs`: Dump the EDAMAME daemon's rolling log files (`/var/log/edamame/edamame_*_<pid>.YYYY-MM-DD` on Unix, beside the binary on Windows) to the job log AND copy them to `$RUNNER_TEMP/edamame-daemon-logs/`. The path is exported as `EDAMAME_DAEMON_LOGS_PATH` for downstream `actions/upload-artifact` steps. See [Daemon log collection](#daemon-log-collection) for an upload example. (default: false)  
+- `display_logs`: Dump the EDAMAME daemon's rolling log files (`/var/log/edamame/edamame_*_<pid>.YYYY-MM-DD` on Unix, beside the binary on Windows) to the job log AND keep a copy of them in `$RUNNER_TEMP/edamame-daemon-logs/`, both through the action's log sanitizer (Python 3.8 or later). The path is exported as `EDAMAME_DAEMON_LOGS_PATH` for downstream `actions/upload-artifact` steps. See [Daemon log collection](#daemon-log-collection) for an upload example. (default: false)  
 - `debug`: Enable debug mode - downloads debug version of binary and sets log level to debug (default: false)  
+- `edamame_posture_version`: The EDAMAME Posture release to install (`X.Y.Z`), by its tag, even one not published yet (a prerelease), with that release's own installer (`install.sh --version`, EDAMAME Posture 2.4.0 and later: an older release's installer is refused). Empty: the latest published release, as before (on Linux, the version the APT or APK repository holds: since EDAMAME Posture 2.4.0 a repository receives a version only once its release is published, so this is the latest published release, or the one before it while the repository catches up). When empty, the `EDAMAME_ACTION_POSTURE_VERSION` environment variable is read instead (a workflow can set it once for every call of the action); the step writes the version to it for the later steps of the job (default: "")  
 - `get_device_info`: Display device info including eBPF support status. Linux only (default: false)
 - `verify_ebpf`: Verify eBPF is properly embedded in the binary. Fails if eBPF was not compiled in (build failure). Runtime restrictions (kernel settings, containers) are acceptable and won't fail. Implies `get_device_info=true`. Linux only (default: false)
-- `whitelist`: Named whitelist to enforce (default: ""): `github_ubuntu`, `github_macos`, `github_windows`, `github`, `builder` or `edamame`. The action applies it to the daemon explicitly (a daemon reused from an earlier job on a persistent runner keeps its own otherwise) and fails the setup on a name that does not exist.
-- `exit_on_whitelist_exceptions`: Exit with error when whitelist exceptions are detected (default: true). It checks the whitelist this job set up; a job that set none has nothing to check (a whitelist an earlier job left on a persistent daemon is not used), and a whitelist that cannot be checked (capture not running) fails the job
-- `exit_on_blacklisted_sessions`: Exit with error when blacklisted sessions are detected (default: false)
-- `exit_on_anomalous_sessions`: Exit with error when anomalous sessions are detected (default: false)
+- `whitelist`: Named whitelist to enforce (default: ""): `github_ubuntu`, `github_macos`, `github_windows`, `github`, `builder` or `edamame`. The action applies it to the daemon explicitly (a daemon reused from an earlier job on a persistent runner keeps its own otherwise) and fails the setup on a name that does not exist. It also turns on the daemon's live whitelist check, as `check_whitelist` does. A custom whitelist (`auto_whitelist`, or `set_custom_whitelists` with `custom_whitelists_path`) applies in its place, and the setup warns: the two are not merged, and the live check then checks the custom whitelist (see [Combining with Default Whitelists](#combining-with-default-whitelists)).
+- `exit_on_whitelist_exceptions`: Exit with error when whitelist exceptions are detected (default: true). It checks the whitelist this job set up; a job that set none has nothing to check (a whitelist an earlier job left on a persistent daemon is not used), and a whitelist that cannot be checked (capture not running) fails the job (exit 2)
+- `exit_on_blacklisted_sessions`: Exit with error when blacklisted sessions are detected (default: false). A blacklisted session the daemon holds fails the job (exit 1), also one seen before the capture stopped; with none held, the gate exits 2 when the capture is not running or the daemon does not answer
+- `exit_on_anomalous_sessions`: Exit with error when anomalous sessions are detected (default: false). Same rules as `exit_on_blacklisted_sessions`, for anomalous sessions. With edamame_posture 2.3.5 and later, the gate says in its output when the anomaly model had not judged any session yet
+
+  The three session gates run with `dump_sessions_log: true` and need the packet capture (`packet_capture`, or `network_scan` with `packet_capture: auto`) started at setup. Exit 1 is a violation; exit 2 means a gate could not certify (the capture is not running, or the daemon did not answer) and no gate found a violation: it fails the job, but it is not a violation found. Only the sessions active since this job's setup count (see [Persistent self-hosted runners](#persistent-self-hosted-runners-only-this-jobs-findings-fail-the-gate)).
 - `vulnerability_detection`: Start the runtime attack pattern detector during setup (default: false). When combined with `exit_on_vulnerability_findings: true`, the action fails fast unless `agentic_mode` is `analyze` or `auto`, `agentic_provider` is set, and the provider credential env var is present.
 - `vulnerability_detection_interval`: Detector tick interval in seconds (default: 60)
 - `dump_vulnerability_findings`: Print runtime attack pattern detector status/findings in a later action invocation (default: false)
@@ -316,11 +325,12 @@ The action sets `EDAMAME_POSTURE_CMD` based on the installation method and envir
 - `set_custom_whitelists`: Apply custom whitelists from a file specified in custom_whitelists_path (default: false)
 - `augment_custom_whitelists`: When `true`, runs `augment-custom-whitelists` and writes the result to the file specified by `custom_whitelists_path` (overwriting it). Requires `network_scan: true` with packet capture enabled.
 - `auto_whitelist`: Learn the runner pool's egress whitelist across workflow runs, then enforce it. Requires packet capture (`network_scan: true`). See **Automated Whitelist Lifecycle** below (default: false)
-- `auto_whitelist_artifact_name`: Name of the runner pool's whitelist artifact (default: `edamame-auto-whitelist`); the action appends the runner OS and architecture. Use `edamame-auto-whitelist-${{ matrix.runs-on }}` or a literal runs-on suffix — see **Artifact naming (runner pools)** under Automated Whitelist Lifecycle.
-- `auto_whitelist_stability_threshold`: A learning run counts as stable when it saw no endpoint outside the whitelist (default: "0"); above 0, also when what it added stays at or under that percentage of the entries
+- `auto_whitelist_artifact_name`: Name of the runner pool's whitelist artifact (default: `edamame-auto-whitelist`); the action appends the runner OS and architecture. Make it unique per matrix job, with every matrix value the jobs differ by: `edamame-auto-whitelist-${{ matrix.runs-on }}-${{ matrix.target }}`, or a literal runs-on suffix for a fixed `runs-on`. Jobs that share a name share one artifact, and the last to finish replaces what the others learned — see **Artifact naming (runner pools)** under Automated Whitelist Lifecycle.
+- `auto_whitelist_stability_threshold`: A learning run counts as stable when it saw no endpoint outside the whitelist and removed none (default: "0"); above 0, also when what it added stays at or under that percentage of the entries (a run that removed an endpoint is never stable)
 - `auto_whitelist_stability_consecutive_runs`: Number of consecutive stable runs required (default: "3")
-- `auto_whitelist_max_iterations`: Learning runs after which the whitelist is enforced as it stands, with a warning (default: "25")
-- `promote_exceptions`: At the teardown of an enforcing auto-whitelist run, add the endpoints outside the whitelist instead of failing the job. They are added without review: the job warns, lists them, and keeps them in `auto_whitelist_added.json` in the artifact. A deliberate one-off; left on, it turns enforcement off (default: false)
+- `auto_whitelist_max_iterations`: Runs after which a whitelist that has not settled is reported as not settled (default: "25"); what it then does is `auto_whitelist_unsettled`
+- `auto_whitelist_unsettled`: What a whitelist that has not settled after `auto_whitelist_max_iterations` runs does: `learn` keeps learning, and each run warns with what the last runs added; `enforce` enforces it as it stands (the behaviour before this input). See **A whitelist that does not settle** under Automated Whitelist Lifecycle (default: "learn")
+- `promote_exceptions`: At the teardown of an enforcing auto-whitelist run, add the endpoints outside the whitelist instead of failing the job. They are added without review: the job warns, lists them, and keeps them in `auto_whitelist_added.json` in the artifact. It acts on enforcing runs only; a learning run learns whatever it says. A deliberate one-off; left on, it turns enforcement off (default: false)
 - `include_local_traffic`: Include local traffic in network capture and session logs (default: false)
 - `agentic_mode`: AI assistant mode for automated security todo processing: `auto` (execute actions), `analyze` (recommendations only), `disabled` (leave the daemon's persisted agentic state as it is; default), or `off` (turn agentic protection off: the Assistant, attack pattern detection and divergence detection; requires edamame_posture >= 2.0.2). Strict vulnerability gating needs `analyze` or `auto` unless `adjudication_mode` is `advisory` or `deterministic`
 - `agentic_provider`: LLM provider for AI assistant: `edamame` (recommended), `claude`, `openai` (all use `EDAMAME_LLM_API_KEY` env), `ollama` (uses `EDAMAME_LLM_BASE_URL` env), or `none` (default: "none")
@@ -442,6 +452,7 @@ A job that only reads public repositories needs neither. In a private repository
 1. **Apply this job's whitelist**  
    - Applies the `whitelist` input to the daemon explicitly (a daemon an earlier job started on a persistent runner is reused as it is); an unknown name fails the setup
    - Records which whitelist this job asked for, so the teardown checks that one and never a whitelist an earlier job left behind
+   - Warns when `whitelist` is set together with a custom whitelist (`auto_whitelist`, or `set_custom_whitelists` with `custom_whitelists_path`): the custom whitelist applies in place of the named one, and the live whitelist check that `whitelist` turns on then checks the custom whitelist
 
 1. **Set up the auto-whitelist** (if `auto_whitelist` is true)  
    - Takes the runner pool's whitelist from the newest artifact of an earlier run of the same workflow on the same branch (never a fork or an untrusted trigger); any listing or download failure fails the job
@@ -469,8 +480,9 @@ A job that only reads public repositories needs neither. In a private repository
    - Checks this job's egress sessions, from its setup to the check, against the whitelist file it downloaded, not against whatever the daemon holds
    - With edamame_posture 2.3.5 and later the daemon refreshes its session list for the check: one call, which normally takes one capture pass and about 2 seconds and can take up to about three minutes when a pass is slow. An older daemon refreshes its list about once a minute: the check is repeated until that list has changed, for about 70 seconds
    - The daemon's session list keeps a session for about 2 hours after its last packet, whether or not it is in the whitelist, and a busy host can drop sessions earlier: when the job's setup is 2 hours or more before the check, the sessions that ended more than 2 hours before the check may not be checked, and the step warns
-   - Enforcing run: anything outside the whitelist is a violation and is not learned (unless `promote_exceptions` is true); learning run: the traffic is added and a run that saw nothing new counts toward stability
+   - Enforcing run: anything outside the whitelist is a violation and is not learned (unless `promote_exceptions` is true); learning run: the traffic is added and a run that saw nothing new counts toward stability. A learning run past `auto_whitelist_max_iterations` runs (with `auto_whitelist_unsettled: learn`) warns that the whitelist has not settled, with what the last runs added
    - Records the verdict in `auto_whitelist_verdict.json`. A check the daemon refuses certifies nothing: it is not repeated, and the job fails
+   - When the job uploads, warns if this workflow run already holds the pool's artifact, uploaded by another job (see [Artifact naming (runner pools)](#artifact-naming-runner-pools)). It reads the run's artifacts with the `token` input, which needs `actions: read`, as the setup's download does. The warning changes no result, and an error while checking is a warning about the check
 
 1. **Dump sessions log**  
    - If `dump_sessions_log` is true, retrieves network sessions from daemon
@@ -486,7 +498,7 @@ A job that only reads public repositories needs neither. In a private repository
 
 1. **Collect EDAMAME daemon logs**  
    - If `display_logs` is true, dumps the daemon's rolling logs (`/var/log/edamame/edamame_*_<pid>.YYYY-MM-DD` on Unix, beside the binary on Windows) to the job log
-   - Copies the same files to `$RUNNER_TEMP/edamame-daemon-logs/` and exports the path as `EDAMAME_DAEMON_LOGS_PATH`
+   - Keeps a sanitized copy of each in `$RUNNER_TEMP/edamame-daemon-logs/` and exports the path as `EDAMAME_DAEMON_LOGS_PATH`
    - Suitable for downstream `actions/upload-artifact` consumption (see [Daemon log collection](#daemon-log-collection))
 
 1. **Create custom whitelist**  
@@ -606,6 +618,8 @@ This GitHub Action provides multiple automation capabilities that can be combine
 **Exit Behavior**:
 - Workflow succeeds (exit 0) if no violations detected
 - Workflow fails (exit 1) if any enabled check detects violations
+- Workflow fails (exit 2) if an enabled check could not certify and none detected a violation: the packet capture is not running (start it at setup with `packet_capture`), or the daemon did not answer. A blacklisted or anomalous session the daemon holds is still a violation (exit 1) with the capture off.
+- With edamame_posture 2.3.5 and later, only the sessions active since this job's setup fail a check (`--since`); older sessions the daemon still holds are printed as warnings
 - Detailed session logs show exactly what was detected
 
 **Best for**:
@@ -646,6 +660,7 @@ This GitHub Action provides multiple automation capabilities that can be combine
 - Action creates `$HOME/cancel_pipeline.sh` (when no custom path is provided) with captured CI environment variables
 - Uses `sudo -E` to preserve `$HOME` so daemon and action share the same path (e.g., `/home/runner` on GitHub Actions, `/Users/runner` on macOS, `C:\Users\runneradmin` on Windows)
 - Script contains embedded `GITHUB_TOKEN` value (not environment reference) so the daemon doesn't need token access
+- On GitLab CI the script cancels through the GitLab API with `GITLAB_TOKEN`, a token with API access, and needs curl 7.55 or later; an HTTP error is logged as a failure. GitLab takes no CI job token for a pipeline cancel, so the job's `CI_JOB_TOKEN` is not used: without `GITLAB_TOKEN` the script sends nothing and logs an error
 - Daemon executes script when violations detected using `bash $HOME/cancel_pipeline.sh`
 - Daemon never has direct access to authentication tokens
 - Works securely even when daemon runs with sudo/elevated privileges
@@ -877,7 +892,8 @@ A **whitelist** is a list of approved network endpoints (domains, IPs, ports) th
    - Pre-configured lists of common CI/CD infrastructure endpoints (GitHub Actions, package managers, build tools)
    - Platform-specific to account for OS differences
    - Suitable for standard workflows with typical dependencies
-   - Automatically applied based on your runner OS
+   - Applied when named in the `whitelist` input
+   - Name the services the runner and EDAMAME Posture use; entries that name a network owner apply only to destinations without a name, so a connection to most named hosts of a cloud or CDN provider needs its own entry in a custom whitelist
 
 2. **Custom Whitelists**
    - User-defined lists tailored to your specific workflow requirements
@@ -1031,7 +1047,9 @@ Once your whitelist is complete and validated, switch to enforcement mode where 
     packet_capture: true
     custom_whitelists_path: ./whitelists.json
     set_custom_whitelists: true             # Apply the whitelist
-    check_whitelist: true                   # Enable real-time checking
+    whitelist: github_ubuntu                # Turns on real-time checking, with every edamame_posture (since 2.3.5
+                                            # check_whitelist: true does too, without a name); the custom
+                                            # whitelist replaces the named one (the setup warns)
     cancel_on_violation: true               # Cancel workflow on violation
 
 # ... your build/test steps ...
@@ -1047,8 +1065,8 @@ Once your whitelist is complete and validated, switch to enforcement mode where 
 1. EDAMAME loads your custom whitelist at workflow start
 2. Monitors all network traffic in real-time during execution
 3. Compares each connection against the whitelist
-4. If `check_whitelist: true` and `cancel_on_violation: true`:
-   - Immediately attempts to cancel the workflow when a violation is detected
+4. With `whitelist` (or `check_whitelist: true`) and `cancel_on_violation: true`:
+   - Immediately attempts to cancel the workflow when a violation of the whitelist in force is detected (`github_ubuntu` until the custom whitelist is loaded, then the custom whitelist)
 5. If `exit_on_whitelist_exceptions: true`:
    - Fails the workflow at the end if any violations occurred
 6. Detailed logs show exactly which endpoints violated the whitelist
@@ -1137,7 +1155,9 @@ jobs:
           packet_capture: true
           custom_whitelists_path: ./whitelists.json
           set_custom_whitelists: true
-          check_whitelist: true
+          whitelist: github_ubuntu   # Turns on real-time checking, with every edamame_posture (since 2.3.5
+                                     # check_whitelist: true does too, without a name); the custom whitelist
+                                     # replaces the named one once loaded (the setup warns)
           cancel_on_violation: true
 
       # Your actual workflow steps
@@ -1291,27 +1311,31 @@ You can manually edit these files to:
 
 **Solutions**:
 1. Ensure `packet_capture: true` is set
-2. Enable both `check_whitelist: true` (real-time) and `exit_on_whitelist_exceptions: true` (end-of-run)
+2. Enable both the live check (`whitelist` or `check_whitelist: true`, with `cancel_on_violation: true`; before edamame_posture 2.3.5 `check_whitelist` also needs a `whitelist` name) and `exit_on_whitelist_exceptions: true` (end-of-run)
 3. Check that EDAMAME Posture has network capture permissions
 4. On Windows, note that packet capture has licensing limitations
-5. If using a custom whitelist without a default `whitelist` name, ensure `set_custom_whitelists` is true. The action will load the whitelist immediately after startup.
+5. A custom whitelist is loaded only when `set_custom_whitelists` is true with `custom_whitelists_path` and without `create_custom_whitelists` (or when `auto_whitelist` is true), whether or not `whitelist` is set. The action loads it during the setup, after the daemon starts.
 
 ### Advanced Features
 
 #### Combining with Default Whitelists
 
-You can use custom whitelists alongside default whitelists:
+A custom whitelist replaces the named whitelist; the two are not merged. When `auto_whitelist` is set, or `custom_whitelists_path` with `set_custom_whitelists` (without `create_custom_whitelists`), the daemon loads the custom whitelist (`custom_whitelist`) in place of the named one. With both set, the custom whitelist file is loaded after the auto-whitelist and applies. The setup says so with a warning that names the whitelist that applies:
 
 ```yaml
-- name: Setup with Hybrid Whitelist
+- name: Setup with a custom whitelist
   uses: edamametechnologies/edamame_posture_action@v1
   with:
-    whitelist: github_ubuntu              # Default whitelist as base
-    custom_whitelists_path: ./custom.json # Additional custom rules
+    whitelist: github_ubuntu              # Replaced by the custom whitelist (the setup warns)
+    custom_whitelists_path: ./custom.json # The whitelist this job is checked against
     set_custom_whitelists: true
 ```
 
-The CLI will merge both lists for enforcement.
+`whitelist` does more than name a list: it also turns on the daemon's live whitelist check, as `check_whitelist` does. The check is on only when the daemon was started with it (with a whitelist name, or with `check_whitelist`): a daemon started without either, to which a later call applied a name, has none, and a daemon an earlier job left on a persistent runner keeps what that job started it with; the setup's warnings say "if". That check acts with `cancel_on_violation`, and it reads the whitelist in force: the named whitelist from the daemon's start until the custom whitelist is loaded, then the custom whitelist; the daemon's log names the list it reads when it changes. Removing `whitelist` turns the live check off unless `check_whitelist` is set: with edamame_posture 2.3.5 and later the daemon starts with `check_whitelist` and no `whitelist` name, and its live check reads the whitelist loaded later (an older daemon does not start that way). With `auto_whitelist`, the whitelist in force in a learning run is the one learned so far, and it is empty in the first run: with `whitelist` (or `check_whitelist`) and `cancel_on_violation` set, the live check cancels a learning run at its first endpoint not learned yet. The setup's warning says so, for `whitelist` and for `check_whitelist` without a name.
+
+To keep endpoints of a named list, copy them into your custom whitelist. A whitelist in the file may `extends` only whitelists the same file defines: a file whose whitelist extends a named list (`github_ubuntu`, ...) is refused, and the setup fails (edamame_posture 2.0.3 and later).
+
+A later call of the action in the same job that loads a custom whitelist or the auto-whitelist in place of a named whitelist an earlier call applied warns too, and names that whitelist. A job's first call that loads one without the step "Apply this job's whitelist" (no setup inputs, or a call that reads the attack pattern findings) warns about its own `whitelist` the same way.
 
 #### Blacklist Integration
 
@@ -1355,9 +1379,9 @@ Machine learning-based anomaly detection complements whitelist enforcement:
 | `augment_custom_whitelists` | boolean | false | Merge new entries into existing whitelist |
 | `auto_whitelist` | boolean | false | **Automated whitelist lifecycle (see below)** |
 | `exit_on_whitelist_exceptions` | boolean | true | Fail workflow on violations (end-of-run) |
-| `check_whitelist` | boolean | false | Enable real-time whitelist checking |
+| `check_whitelist` | boolean | false | Enable real-time whitelist checking of the whitelist the daemon has loaded (`whitelist` turns it on by itself; before edamame_posture 2.3.5 it needs a `whitelist` name) |
 | `cancel_on_violation` | boolean | false | Cancel workflow immediately on violation |
-| `whitelist` | string | "" | Named whitelist (`github_ubuntu`, `github_macos`, `github_windows`, ...); an unknown name fails the setup |
+| `whitelist` | string | "" | Named whitelist (`github_ubuntu`, `github_macos`, `github_windows`, ...); an unknown name fails the setup; a custom whitelist replaces it |
 
 ## Automated Whitelist Lifecycle (Auto-Whitelist Mode)
 
@@ -1370,8 +1394,9 @@ The auto-whitelist learns the egress endpoints of a runner pool across workflow 
 Each run starts in the mode its saved state says, decided **before** the run:
 
 1. **First run**: no artifact yet. The job's egress traffic becomes the whitelist.
-2. **Learning runs**: the whitelist is checked against the job's traffic; what is outside it is added. A run that saw nothing new counts as stable.
-3. **Enforcing runs**: after `auto_whitelist_stability_consecutive_runs` stable runs in a row (default 3), or after `auto_whitelist_max_iterations` learning runs (default 25, with a warning that the whitelist did not settle), every run checks the job's traffic against the whitelist. Anything outside it fails the job and is not added. `promote_exceptions: true` adds it instead, without review (see below).
+2. **Learning runs**: the whitelist is checked against the job's traffic; what is outside it is added. A run that saw nothing new and removed nothing counts as stable.
+3. **Enforcing runs**: after `auto_whitelist_stability_consecutive_runs` stable runs in a row (default 3), every run checks the job's traffic against the whitelist. Anything outside it fails the job and is not added. `promote_exceptions: true` adds it instead, without review (see below).
+4. **Not settled**: a whitelist still learning after `auto_whitelist_max_iterations` runs (default 25) keeps learning, and each of its runs warns with what the last runs added (`auto_whitelist_unsettled: learn`, the default). With `auto_whitelist_unsettled: enforce` it is enforced as it stands instead. See [A whitelist that does not settle](#a-whitelist-that-does-not-settle).
 
 What is checked and learned:
 
@@ -1407,7 +1432,8 @@ jobs:
           auto_whitelist_artifact_name: edamame-auto-whitelist-ubuntu-latest
           # Optional tuning:
           # auto_whitelist_stability_consecutive_runs: "3"   # clean runs before enforcing
-          # auto_whitelist_max_iterations: "25"              # learning runs at most
+          # auto_whitelist_max_iterations: "25"              # runs before "not settled" warnings
+          # auto_whitelist_unsettled: "learn"                # or "enforce" it as it stands then
 
       # Step 2: Your Build/Test/Deploy Work
       - name: Build Application
@@ -1434,16 +1460,35 @@ jobs:
 
 **Run 6 and later (enforcing)**: a run whose traffic stays inside the whitelist passes. A run that contacts anything else **fails**, lists the endpoints, and leaves the whitelist unchanged, so the next run fails on them too until someone decides.
 
+### Rotating host names and removed endpoints
+
+Names that rotate on hosted runners are learned as one family entry, so a later run that meets another member adds nothing. Two cases: a numbered storage account under a shared-hosting suffix (`productionresultssa<digits:1-2>.blob.core.windows.net`), and per-region or per-role front ends under one provider's domain (`hosted-compute-<chars>.githubapp.com`).
+
+Entries you write are kept as written, with two caveats:
+- an entry copied from a learned list, or a learned entry whose name you edited, keeps the learned description and is folded like a learned one (write your own description to keep it as is);
+- process bindings are kept by the learning step (`augment-custom-whitelists-from-file`). The fallback for a posture older than 2.0.3 augments the daemon's live whitelist instead, and drops them.
+
+Each learning run counts the endpoints of the stored whitelist that the learned one no longer allows (`removed_count` in the verdict, `last_removed_count` in the state, and a log line). An endpoint without a name or an address (a whole network, by its AS fields) is still allowed only by another such endpoint with the same AS number, owner and country. A learning run that removed an endpoint is not counted as stable, whatever it added and whatever `auto_whitelist_stability_threshold` says. This happens, for example, when a learned family that a newer ownership list no longer allows is dropped: the names of it that the run meets are learned again in its place.
+
+The count reads what each endpoint allows, not how it is written, and errs towards counting: a wildcard you write in place of a learned family (`*.blob.core.windows.net` for `productionresultssa<digits:1-2>.blob.core.windows.net`) counts that family as removed once, which costs one more learning run.
+
+An enforced whitelist is never learned again, so a narrower ownership list reaches it only when the lifecycle goes back to learning.
+
+These still count as new: traffic without a name, one-off hosts of a job, and names under a shared-hosting suffix that differ in letters. A pool can therefore need more learning runs than the stability window.
+
+A whitelist learned by 2.3.5 should be enforced by 2.3.5 or later: earlier daemons match a family entry against nothing.
+
 ### Configuration Options
 
 | Input | Type | Default | Description |
 |-------|------|---------|-------------|
 | `auto_whitelist` | boolean | `false` | Enable the auto-whitelist |
 | `auto_whitelist_artifact_name` | string | `edamame-auto-whitelist` | Runner pool's artifact name; the OS and architecture are appended (see **Artifact naming** below) |
-| `auto_whitelist_stability_threshold` | string | `"0"` | A learning run is stable when it saw nothing outside the whitelist; above 0, also when its additions stay at or under this percentage |
+| `auto_whitelist_stability_threshold` | string | `"0"` | A learning run is stable when it saw nothing outside the whitelist and removed nothing; above 0, also when its additions stay at or under this percentage (a run that removed an endpoint is never stable) |
 | `auto_whitelist_stability_consecutive_runs` | string | `"3"` | Consecutive stable learning runs before the whitelist is enforced |
-| `auto_whitelist_max_iterations` | string | `"25"` | Learning runs after which the whitelist is enforced as it stands |
-| `promote_exceptions` | boolean | `false` | Add the endpoints outside the whitelist instead of failing (unreviewed; see below) |
+| `auto_whitelist_max_iterations` | string | `"25"` | Runs after which a whitelist that has not settled is reported as not settled |
+| `auto_whitelist_unsettled` | string | `"learn"` | What a whitelist not settled after `auto_whitelist_max_iterations` runs does: `learn` keeps learning and warns on each run; `enforce` enforces it as it stands (see below) |
+| `promote_exceptions` | boolean | `false` | On an enforcing run, add the endpoints outside the whitelist instead of failing (unreviewed; see below). No effect on a learning run |
 
 ### Artifact naming (runner pools)
 
@@ -1452,7 +1497,7 @@ The whitelist and its state travel in one GitHub artifact, per runner pool, OS a
 - **Name it after the pool** (the job's `runs-on` label): `edamame-auto-whitelist-${{ matrix.runs-on }}`, or the literal label for a fixed `runs-on`. The action appends the runner OS and architecture: `edamame-auto-whitelist-ubuntu-latest` is stored as `edamame-auto-whitelist-ubuntu-latest-linux-x64`. A pool label shared across operating systems can therefore never mix their whitelists.
 - **Only trusted earlier runs feed it**: the artifact is taken from the newest run of the **same workflow file**, on the **same branch**, in this repository (never a fork), triggered by `push`, `workflow_dispatch`, `schedule`, `merge_group`, `release` or `repository_dispatch` (a `pull_request` run feeds only other `pull_request` runs of its branch). `pull_request_target`, `workflow_run` and other triggers never feed a whitelist. Another workflow using the same name keeps its own whitelist.
 - **Failures fail**: if the artifacts cannot be listed or downloaded (IP allow list, API error), or the artifact is incomplete, the job fails. Only a listing that answered with no eligible artifact starts a new whitelist.
-- **Files**: `auto_whitelist.json` (the whitelist), `auto_whitelist_state.json` (iteration, consecutive stable runs, next mode), `auto_whitelist_verdict.json` (this run's result: mode, endpoints outside the whitelist, endpoints added) and `auto_whitelist_added.json`. During the job they are in `$RUNNER_TEMP/edamame-auto-whitelist` (`EDAMAME_AUTO_WHITELIST_DIR`).
+- **Files**: `auto_whitelist.json` (the whitelist), `auto_whitelist_state.json` (iteration, consecutive stable runs, next mode), `auto_whitelist_verdict.json` (this run's result: mode, endpoints outside the whitelist, endpoints added, endpoints removed, and `name_matches`: of the sessions the whitelist matched by destination name, how many read each measurement of that name for their address (`answered`: the daemon observed a DNS answer giving the address for the name, by the session's first packet; `reverse_confirmed`: the name is the address's reverse name and a lookup of the name returned the address; `refuted_no_such_name`, `refuted_no_records`, `refuted_other_addresses`: the name is the address's reverse name and a lookup of the name found no such name, no address of that family, or other addresses only; `not_this_name`: the observed answers for the name gave other addresses only; `unobserved`: no answer for the name was observed; `unmeasured`), as the daemon reports them, `null` from a daemon that does not; it changes no result) and `auto_whitelist_added.json`. During the job they are in `$RUNNER_TEMP/edamame-auto-whitelist` (`EDAMAME_AUTO_WHITELIST_DIR`).
 
 ```yaml
 jobs:
@@ -1470,7 +1515,9 @@ jobs:
           auto_whitelist_artifact_name: edamame-auto-whitelist-${{ matrix.runs-on }}
 ```
 
-Matrix legs of one workflow that share a `runs-on` label, OS and architecture share one artifact: the last leg to finish writes it.
+Matrix legs of one workflow that share a `runs-on` label, OS and architecture share one artifact: each leg's upload replaces the one before it, so the last leg to finish writes the whitelist and its state, and what the other legs learned is lost. When legs differ in something else (a build target, for instance), put it in the name as well, such as `edamame-auto-whitelist-${{ matrix.runs-on }}-${{ matrix.target }}`; a new name starts a new whitelist.
+
+At the teardown, a job warns when its workflow run already holds the pool's artifact, uploaded by another job. The warning does not change the job's result, and an error while checking is a warning too. The check sees the uploads made before it ran (in a re-run, those of the current attempt). It does not see two jobs that check before either has uploaded, an upload another job made in an earlier attempt, or runs of the workflow that overlap: each run uploads into its own artifacts, the next run takes the newest of them, and what the other run learned is lost without a warning. A job that runs the teardown twice (two calls of the action with `auto_whitelist`) warns at the second about its own first upload.
 
 **Migrating from action versions before 1.2**: artifacts named without the OS and architecture suffix, and the repository-wide `auto-whitelist-state` artifact, are not read, so every pool learns its whitelist again under the new name. `auto_whitelist_state_artifact_name` is ignored. Delete the old artifacts once the new ones exist:
 
@@ -1479,9 +1526,24 @@ gh api "repos/OWNER/REPO/actions/artifacts?name=edamame-auto-whitelist-ubuntu-la
   --jq '.artifacts[].id' | xargs -I {} gh api -X DELETE repos/OWNER/REPO/actions/artifacts/{}
 ```
 
+### A whitelist that does not settle
+
+A whitelist settles when `auto_whitelist_stability_consecutive_runs` runs in a row (default 3) saw nothing outside it and removed nothing. A job that meets a new name on most runs (rotating hosts, one-off downloads) never gets there. `auto_whitelist_max_iterations` (default 25) is the number of runs after which the action says so, and `auto_whitelist_unsettled` decides what happens then:
+
+- **`learn` (default)**: the whitelist keeps learning. A new endpoint is added and does not fail the job; the whitelist is enforced only once it settles, however many runs that takes. Each run warns, in the job log and the job summary, that the whitelist has not settled after N runs, and lists what the last runs added: the number of endpoints each of the last five learning runs added, and some of their names (at most ten in the warning, at most ten per run in the summary). The setup reports the mode as `LEARNING, NOT SETTLED`.
+- **`enforce`**: the whitelist is enforced as it stands, with a warning that it did not settle. A new endpoint fails the job and is not learned. This was the only behaviour before this input, and it suits a job whose whitelist you have reviewed and accept as it is.
+
+With `enforce`, a whitelist that never settled fails the job on every name it has not met yet, and the job keeps failing until someone promotes the names or deletes the artifact. With `learn`, a new endpoint fails nothing until the whitelist settles (the other gates of the job still apply): read the warning, and either make the job's traffic stable (a custom whitelist with wildcards for rotating names, see Troubleshooting) or switch to `enforce` once you have reviewed the whitelist.
+
+The setting is read at each run's setup, so changing it takes effect at the next run. A whitelist an earlier version of the action enforced because of `auto_whitelist_max_iterations` goes back to learning under `learn` (its state records that the whitelist did not settle), and is enforced again once it settles.
+
+`promote_exceptions` acts on enforcing runs only: under `learn` that is a whitelist that settled, under `enforce` also one past `auto_whitelist_max_iterations`. A learning run, not settled or not, learns its traffic whatever `promote_exceptions` says, and keeps counting toward stability.
+
+The record of what the last runs added is kept in the state (`recent_runs` in `auto_whitelist_state.json` and in the verdict). A state saved by an earlier version has none: the first run after the upgrade lists its own additions only, and the record fills as runs learn.
+
 ### Promoting endpoints (`promote_exceptions`)
 
-When an enforcing run fails on an endpoint you have reviewed and want to allow, rerun with `promote_exceptions: true`: the endpoints outside the whitelist are added instead of failing the job. They are added **without further review**: the job warns, lists them, and keeps them in `auto_whitelist_added.json` in the artifact. Pass it from a repository variable and reset the variable right after:
+When an enforcing run fails on an endpoint you have reviewed and want to allow, rerun with `promote_exceptions: true` (a learning run, including a whitelist that has not settled under `auto_whitelist_unsettled: learn`, adds its endpoints anyway and ignores it): the endpoints outside the whitelist are added instead of failing the job. They are added **without further review**: the job warns, lists them, and keeps them in `auto_whitelist_added.json` in the artifact. Pass it from a repository variable and reset the variable right after:
 
 ```bash
 gh variable set EDAMAME_AUTO_WHITELIST_PROMOTE_EXCEPTIONS --body "true" --repo OWNER/REPO
@@ -1508,7 +1570,7 @@ Left on, promotion adds everything and enforces nothing.
 - A runner pool that runs the same workflow regularly
 
 **Not a good fit:**
-- Pipelines that contact different endpoints on every run (the whitelist does not settle, and is then enforced as it stands)
+- Pipelines that contact different endpoints on every run (the whitelist does not settle: it keeps learning and warns, or with `auto_whitelist_unsettled: enforce` is enforced as it stands)
 - Endpoints with rotating names (numbered hosts, regional names): each new name is a new endpoint
 - When you need to review every entry: use a custom whitelist (`custom_whitelists_path`) under version control
 
@@ -1535,6 +1597,16 @@ Mode: LEARNING (iteration 4, 2/3 consecutive runs without a new endpoint, 42 end
 Mode: ENFORCING (3 consecutive runs saw nothing new; 44 endpoints). A new endpoint fails this job and is not learned.
 ```
 
+```
+Mode: LEARNING, NOT SETTLED (iteration 31; 30 runs, past auto_whitelist_max_iterations (25), and 0/3 consecutive runs without a new endpoint, 97 endpoints). With auto_whitelist_unsettled: learn the whitelist keeps learning: a new endpoint does not fail the job until 3 consecutive runs see nothing new. The teardown reports what the last runs added.
+```
+
+The teardown of such a run warns, and the job summary repeats it with a table of the last runs (iteration, run, endpoints outside the whitelist, added, removed, names added):
+
+```
+::warning::auto_whitelist: the whitelist has not settled after 31 runs (auto_whitelist_max_iterations: 25). It keeps learning and is not enforced: a new endpoint does not fail the job until 3 consecutive runs see nothing new (now 0/3). What the last 5 run(s) added, oldest first: 3, 0, 4, 2, 1 endpoint(s) (TCP objects.githubusercontent.com:443, ...). To enforce it as it stands, set auto_whitelist_unsettled: enforce (README, "A whitelist that does not settle").
+```
+
 The teardown first says what it checks, then how the daemon's session list was read. With edamame_posture 2.3.5 and later:
 
 ```
@@ -1554,9 +1626,11 @@ It then reports what it checked, and writes the same to the job summary:
 ```
 === Auto-whitelist (edamame-auto-whitelist-ubuntu-latest-linux-x64) ===
 Started: enforcing. Egress sessions checked: 57. Not in the whitelist: 1.
-  TCP gist.githubusercontent.com 185.199.110.133:443 process=python3 AS54113 FASTLY
+  - TCP gist.githubusercontent.com 185.199.110.133:443 process=python3 AS54113 FASTLY
 Result: VIOLATION. The endpoints above are not learned; the job fails at the end of this step list.
 ```
+
+The auto-whitelist steps print each value of an endpoint (its name, address, port, protocol, process and network owner) and the run ids they keep with every character but letters, digits, space and `. * _ : / < > , ( ) -` as `?`, and each line starts with fixed text. An error the daemon gives is shown whole, on one line, with `##[` as `## [` and `%` as `?`. The whitelist file and the verdict keep everything as learned.
 
 ### Troubleshooting
 
@@ -1580,8 +1654,8 @@ Result: VIOLATION. The endpoints above are not learned; the job fails at the end
 
 **Problem**: The whitelist never settles
 
-- The job contacts new endpoints on every run (often rotating names). It is enforced after `auto_whitelist_max_iterations` learning runs anyway, with a warning, and then fails on each new name.
-- Review the `added` list in `auto_whitelist_verdict.json` of the learning runs to see what keeps changing.
+- The job contacts new endpoints on every run (often rotating names). After `auto_whitelist_max_iterations` runs each run warns that the whitelist has not settled and lists what the last runs added; it keeps learning, and a new endpoint does not fail the job (`auto_whitelist_unsettled: learn`, the default). With `auto_whitelist_unsettled: enforce` it is enforced as it stands instead, and then fails on each new name. See [A whitelist that does not settle](#a-whitelist-that-does-not-settle).
+- The warning and the job summary name what the last runs added; the `added` list in `auto_whitelist_verdict.json` of each learning run and `recent_runs` in `auto_whitelist_state.json` hold the same.
 - A `auto_whitelist_stability_threshold` above 0 tolerates small additions; a custom whitelist with wildcards (`*.example.com`) is the precise alternative.
 
 **Problem**: The setup fails listing or downloading the artifact
@@ -1898,7 +1972,7 @@ This section shows how GitHub Action inputs map to CLI flags.
 | `network_scan` | `--network-scan` | flag | false | Enable LAN scanning |
 | `packet_capture` | `--packet-capture` | flag | auto | Enable packet capture |
 | `whitelist` | `--whitelist` | string | "" | Whitelist name (also applied with `set-whitelist`) |
-| `check_whitelist` | `--fail-on-whitelist` | flag | false | Fail on whitelist violations |
+| `check_whitelist` | `--fail-on-whitelist` | flag | false | Live whitelist check, acted on by `--cancel-on-violation`; also passed when `whitelist` is set; before edamame_posture 2.3.5 the daemon does not start with it and no `--whitelist` |
 | `check_blacklist` | `--fail-on-blacklist` | flag | true | Fail on blacklist matches |
 | `vulnerability_detection` + `exit_on_vulnerability_findings` | `--fail-on-findings` | flag | true/true | Fail on active vulnerability findings |
 | `cancel_on_violation` | `--cancel-on-violation` | flag | false | Cancel CI on violations |
@@ -1916,7 +1990,7 @@ This section shows how GitHub Action inputs map to CLI flags.
 | `network_scan` | `--network-scan` | flag | false | Enable LAN scanning |
 | `packet_capture` | `--packet-capture` | flag | auto | Enable packet capture |
 | `whitelist` | `--whitelist` | string | "" | Whitelist name |
-| `check_whitelist` | `--fail-on-whitelist` | flag | false | Fail on whitelist violations |
+| `check_whitelist` | `--fail-on-whitelist` | flag | false | Live whitelist check, acted on by `--cancel-on-violation`; also passed when `whitelist` is set; before edamame_posture 2.3.5 the daemon does not start with it and no `--whitelist` |
 | `check_blacklist` | `--fail-on-blacklist` | flag | true | Fail on blacklist matches |
 | `vulnerability_detection` + `exit_on_vulnerability_findings` | `--fail-on-findings` | flag | true/true | Fail on active vulnerability findings |
 | `cancel_on_violation` | `--cancel-on-violation` | flag | false | Cancel CI on violations |
@@ -1934,6 +2008,7 @@ This section shows how GitHub Action inputs map to CLI flags.
 | `exit_on_whitelist_exceptions` | `--fail-on-whitelist` | flag | true | Fail on whitelist violations |
 | `exit_on_blacklisted_sessions` | `--fail-on-blacklist` | flag | false | Fail on blacklist matches |
 | `exit_on_anomalous_sessions` | `--fail-on-anomalous` | flag | false | Fail on anomalous sessions |
+| (job setup time) | `--since <RFC3339>` | string | `EDAMAME_POSTURE_SETUP_TIME` | Added with a `--fail-on-*` flag when the installed binary accepts it (edamame_posture >= 2.3.5) |
 
 ### Other Commands
 

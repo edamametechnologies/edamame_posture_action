@@ -42,7 +42,7 @@ inputs:
     required: false
     default: "auto"
   check_whitelist:
-    description: "Report and enforce whitelist exceptions when capturing network traffic (requires a whitelist name)"
+    description: "Turn on the daemon's live whitelist check, which cancel_on_violation acts on. It checks the whitelist the daemon has loaded at each check: the whitelist input's, or a custom whitelist or auto-whitelist loaded later (with edamame_posture >= 2.3.5 no whitelist name is needed; an older daemon does not start with check_whitelist and no whitelist)"
     required: false
     default: "false"
   check_blacklist:
@@ -54,7 +54,7 @@ inputs:
     required: false
     default: "true"
   cancel_on_violation:
-    description: "Attempt to cancel the current CI pipeline when violations are detected"
+    description: "Attempt to cancel the current CI pipeline when violations are detected. With packet_capture and edamame_posture >= 2.3.5, a stop of the capture the daemon was running cancels too, and so does a start or restart of it that failed (a capture restart under way or one that worked, and the action's own teardown, do not)"
     required: false
     default: "false"
   cancel_pipeline_script:
@@ -78,7 +78,7 @@ inputs:
     required: false
     default: "false"
   persist_credentials:
-    description: "With checkout: keep the token in the origin remote URL for later git commands of the job (true, default) or remove it once the checkout is done (false: no credential is left in .git/config)"
+    description: "With checkout: keep a credential helper in .git/config for later git commands of the job, reading the token from an owner-only file under RUNNER_TEMP (true, default), or keep nothing (false). A step that runs git in a Docker container of its own does not have that file: see the README"
     required: false
     default: "true"
   wait_for_https:
@@ -102,19 +102,19 @@ inputs:
     required: false
     default: ${{ github.token }}
   whitelist:
-    description: "Whitelist to use for the network scan (only applicable if the background process is started)"
+    description: "Whitelist to use for the network scan (only applicable if the background process is started). It also turns on the daemon's live whitelist check, as check_whitelist does. A custom whitelist (auto_whitelist, or set_custom_whitelists with custom_whitelists_path) applies in its place, and the setup warns: the two are not merged, and the live check then checks the custom whitelist."
     required: false
     default: ""
   exit_on_whitelist_exceptions:
-    description: "Exit with error when whitelist exceptions are detected (directly passed to get-sessions)"
+    description: "Exit with error when whitelist exceptions are detected (passed to get-sessions, with dump_sessions_log). An active whitelist needs the packet capture (packet_capture): without it, or when the daemon does not answer, conformance cannot be certified and the gate exits 2. Only the sessions active since this job's setup count (--since, edamame_posture >= 2.3.5); older ones are printed as warnings."
     required: false
     default: "true"
   exit_on_blacklisted_sessions:
-    description: "Exit with error when blacklisted sessions are detected (directly passed to get-sessions)"
+    description: "Exit with error when blacklisted sessions are detected (passed to get-sessions, with dump_sessions_log). A blacklisted session the daemon holds fails the gate (exit 1), also one seen before the capture stopped; with none held, the gate exits 2 when the packet capture (packet_capture) is not running or the daemon does not answer. Only the sessions active since this job's setup count (--since, edamame_posture >= 2.3.5); older ones are printed as warnings."
     required: false
     default: "false"
   exit_on_anomalous_sessions:
-    description: "Exit with error when anomalous sessions are detected (directly passed to get-sessions)"
+    description: "Exit with error when anomalous sessions are detected (passed to get-sessions, with dump_sessions_log). An anomalous session the daemon holds fails the gate (exit 1), also one seen before the capture stopped; with none held, the gate exits 2 when the packet capture (packet_capture) is not running or the daemon does not answer. Only the sessions active since this job's setup count (--since, edamame_posture >= 2.3.5); older ones are printed as warnings. The gate says in its output when the anomaly model had not judged any session yet (edamame_posture >= 2.3.5)."
     required: false
     default: "false"
   vulnerability_detection:
@@ -224,11 +224,14 @@ inputs:
          run's mode from the state it was saved with.
       2. Teardown (dump_sessions_log: true):
          - enforcing (the whitelist saw nothing new for auto_whitelist_stability_consecutive_runs
-           runs, or auto_whitelist_max_iterations learning runs passed): this job's egress
-           traffic is checked against the whitelist; a new endpoint fails the job and is
-           not learned (unless promote_exceptions is true);
+           runs in a row; or, with auto_whitelist_unsettled: enforce, auto_whitelist_max_iterations
+           runs passed without that): this job's egress traffic is checked against the
+           whitelist; a new endpoint fails the job and is not learned (unless
+           promote_exceptions is true);
          - learning: this job's traffic is added, and a run that saw nothing new counts
-           toward stability.
+           toward stability. Past auto_whitelist_max_iterations runs (with the default
+           auto_whitelist_unsettled: learn) it warns, in the job log and the job summary,
+           that the whitelist has not settled, and lists what the last runs added.
          The check covers the job's egress sessions from its setup to the check. The
          daemon's session list keeps a session for about 2 hours after its last packet,
          whether or not it is in the whitelist, and a host past 100,000 sessions drops
@@ -242,15 +245,18 @@ inputs:
   auto_whitelist_artifact_name:
     description: |
       Name of this runner pool's whitelist artifact (default: edamame-auto-whitelist).
-      Use the job's runs-on label: edamame-auto-whitelist-<matrix.runs-on>, or the literal
-      label for a fixed runs-on. The action appends the runner OS and architecture
-      (edamame-auto-whitelist-ubuntu-latest-linux-x64), so pools never share a whitelist
-      across operating systems. Artifacts are read only from earlier runs of the same
-      workflow on the same branch.
+      Make it unique per matrix job: put in it every matrix value the jobs differ by,
+      for example edamame-auto-whitelist-<matrix.runs-on>-<matrix.target> (each value
+      as a matrix expression in the workflow), or the literal runs-on label for a fixed
+      runs-on. Jobs of one workflow that share a name share one artifact: the last to
+      finish replaces the whitelist the others learned. The action appends the runner OS
+      and architecture (edamame-auto-whitelist-ubuntu-latest-x86_64-unknown-linux-gnu-linux-x64),
+      so pools never share a whitelist across operating systems. Artifacts are read only
+      from earlier runs of the same workflow on the same branch.
     required: false
     default: "edamame-auto-whitelist"
   auto_whitelist_stability_threshold:
-    description: "A learning run counts as stable when it saw no endpoint outside the whitelist (default 0). A value above 0 also counts a run whose additions stay at or under that percentage of the whitelist's entries."
+    description: "A learning run counts as stable when it saw no endpoint outside the whitelist and removed none (default 0). A value above 0 also counts a run whose additions stay at or under that percentage of the whitelist's entries; a run that removed an endpoint is never stable."
     required: false
     default: "0"
   auto_whitelist_stability_consecutive_runs:
@@ -258,9 +264,20 @@ inputs:
     required: false
     default: "3"
   auto_whitelist_max_iterations:
-    description: "Learning runs after which the whitelist is enforced as it stands even if it has not settled (default: 25); the job warns when that happens"
+    description: "Runs after which a whitelist that has not settled is reported as not settled (default: 25). With auto_whitelist_unsettled: learn (the default) it keeps learning, and each run warns; with enforce it is enforced as it stands, and the job warns."
     required: false
     default: "25"
+  auto_whitelist_unsettled:
+    description: |
+      What a whitelist that has not settled after auto_whitelist_max_iterations runs does.
+      learn (default): it keeps learning, and a new endpoint does not fail the job; it is
+      enforced only once auto_whitelist_stability_consecutive_runs runs in a row saw
+      nothing new. Each of its runs warns, in the job log and the job summary, that it has
+      not settled, with what the last runs added (counts, and some of the endpoints).
+      enforce: it is enforced as it stands, as before this input: a new endpoint fails the
+      job and is not learned (unless promote_exceptions is true).
+    required: false
+    default: "learn"
   auto_whitelist_state_artifact_name:
     description: "Deprecated and ignored: the auto-whitelist state travels in the whitelist artifact."
     required: false
@@ -270,8 +287,11 @@ inputs:
       At the auto-whitelist teardown of an enforcing run, add the endpoints outside the
       whitelist to it instead of failing the job. They are added without review: the job
       warns, lists them, and saves them as auto_whitelist_added.json in the artifact.
-      Meant for a deliberate one-off (pass it from a repository variable you reset right
-      after); leaving it on turns enforcement off.
+      It acts on enforcing runs only: a learning run learns its traffic whatever this
+      says. With auto_whitelist_unsettled: learn (the default) a run enforces only once
+      the whitelist has settled; with enforce, also once auto_whitelist_max_iterations
+      runs passed. Meant for a deliberate one-off (pass it from a repository variable
+      you reset right after); leaving it on turns enforcement off.
     required: false
     default: "false"
   include_local_traffic:
@@ -299,13 +319,17 @@ inputs:
     required: false
     default: "false"
   display_logs:
-    description: "Dump the EDAMAME daemon's rolling log files (/var/log/edamame/edamame_*_<pid>.YYYY-MM-DD on Unix, beside the binary on Windows) to the job log AND copy them to $RUNNER_TEMP/edamame-daemon-logs/. Path is exported as EDAMAME_DAEMON_LOGS_PATH for downstream actions/upload-artifact steps."
+    description: "Dump the EDAMAME daemon's rolling log files (/var/log/edamame/edamame_*_<pid>.YYYY-MM-DD on Unix, beside the binary on Windows) to the job log AND keep a copy of them in $RUNNER_TEMP/edamame-daemon-logs/, both through the action's log sanitizer (Python 3.8 or later; without it a log is named with its size and no copy is kept). Path is exported as EDAMAME_DAEMON_LOGS_PATH for downstream actions/upload-artifact steps."
     required: false
     default: "false"
   debug:
     description: "Debug mode: debug logging and debug builds (install.sh --debug-build; on macOS the debug PKG, which needs an installer from edamame_posture >= 2.0.3: an older one installs the release PKG)"
     required: false
     default: "false"
+  edamame_posture_version:
+    description: "The edamame_posture release to install (X.Y.Z), by its tag, even one not published yet (a prerelease), with that release's own installer (install.sh --version, edamame_posture 2.4.0 and later; an older release's installer is refused). Empty (default): the latest published release, as before (on Linux, the version the APT or APK repository holds: since edamame_posture 2.4.0 a repository receives a version only once its release is published). When empty, the EDAMAME_ACTION_POSTURE_VERSION environment variable is read instead; the version is written to it for the later steps of the job."
+    required: false
+    default: ""
   get_device_info:
     description: "Display device info including eBPF support status (Linux only)"
     required: false
@@ -876,9 +900,9 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        mode="${{ inputs.agentic_mode }}"
-        provider="${{ inputs.agentic_provider }}"
-        adjudication_mode="${{ inputs.adjudication_mode }}"
+        mode="${INPUTS_AGENTIC_MODE}"
+        provider="${INPUTS_AGENTIC_PROVIDER}"
+        adjudication_mode="${INPUTS_ADJUDICATION_MODE}"
 
         # advisory / deterministic publish the deterministic result without an
         # adjudicator, so the gate has findings to read whether or not an LLM
@@ -918,6 +942,10 @@ runs:
         esac
 
         echo "[OK] Strict vulnerability gate will run with LLM adjudication: mode=$mode provider=$provider"
+      env:
+        INPUTS_AGENTIC_MODE: ${{ inputs.agentic_mode }}
+        INPUTS_AGENTIC_PROVIDER: ${{ inputs.agentic_provider }}
+        INPUTS_ADJUDICATION_MODE: ${{ inputs.adjudication_mode }}
 
     - name: Install or Update EDAMAME Posture
       id: install_posture
@@ -979,9 +1007,20 @@ runs:
         IN_AGENTIC_PROVIDER: ${{ inputs.agentic_provider }}
         IN_AGENTIC_INTERVAL: ${{ inputs.agentic_interval }}
         IN_DEBUG: ${{ inputs.debug }}
+        IN_POSTURE_VERSION: ${{ inputs.edamame_posture_version }}
       run: |
         set -euo pipefail
         STATE_FILE="$INSTALL_STATE_FILE"
+        # edamame_posture_version, else EDAMAME_ACTION_POSTURE_VERSION from the job's
+        # environment: that release, by its tag, with its own installer. The
+        # release pipeline tests a version this way while it is a prerelease,
+        # which releases/latest does not answer.
+        POSTURE_VERSION="${IN_POSTURE_VERSION:-${EDAMAME_ACTION_POSTURE_VERSION:-}}"
+        POSTURE_VERSION="${POSTURE_VERSION#v}"
+        if [[ -n "$POSTURE_VERSION" ]] && ! [[ "$POSTURE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::edamame_posture_version must be a release version, X.Y.Z (got '${POSTURE_VERSION}')"
+          exit 1
+        fi
         INSTALL_ARGS=(--state-file "$STATE_FILE")
         PASS_PIN="false"
         
@@ -1082,8 +1121,10 @@ runs:
           CAPTURED_GITLAB_CI="${GITLAB_CI:-}"
           CAPTURED_CI_PROJECT_ID="${CI_PROJECT_ID:-}"
           CAPTURED_CI_PIPELINE_ID="${CI_PIPELINE_ID:-}"
+          # GitLab takes no CI job token for a pipeline cancel (its job token
+          # documentation lists the endpoints one reaches): the script keeps
+          # GITLAB_TOKEN, a token with API access, and never the job token.
           CAPTURED_GITLAB_TOKEN="${GITLAB_TOKEN:-}"
-          CAPTURED_CI_JOB_TOKEN="${CI_JOB_TOKEN:-}"
           
           # Create cancellation script using printf
           # Write to $HOME which is accessible by current user (no sudo needed)
@@ -1099,9 +1140,9 @@ runs:
           # mode and access list, and replaces a FIFO or a link at the path
           # without opening or following it.
           write_cancel_script() {
-            printf '#!/bin/sh\n# EDAMAME Pipeline Cancellation Script\nGITHUB_ACTIONS="%s"\nGITHUB_RUN_ID="%s"\nGITHUB_REPOSITORY="%s"\nGITHUB_TOKEN="%s"\nGITLAB_CI="%s"\nCI_PROJECT_ID="%s"\nCI_PIPELINE_ID="%s"\nGITLAB_TOKEN="%s"\nCI_JOB_TOKEN="%s"\nif [ -n "$GITHUB_RUN_ID" ]; then\n  LOGFILE="$HOME/cancel_pipeline_${GITHUB_RUN_ID}.log"\nelif [ -n "$CI_PIPELINE_ID" ]; then\n  LOGFILE="$HOME/cancel_pipeline_${CI_PIPELINE_ID}.log"\nelse\n  LOGFILE="$HOME/cancel_pipeline.log"\nfi\nlog() { echo "$1" >> "$LOGFILE"; sync 2>/dev/null; echo "$1"; }\nlog ""\nlog "========================================"\nlog "EDAMAME Pipeline Cancellation Script"\nlog "Timestamp: $(date +%%Y-%%m-%%dT%%H:%%M:%%S)"\nlog "========================================"\nREASON="${1:-Policy violation detected}"\nlog "Reason: $REASON"\nlog "GITHUB_ACTIONS=$GITHUB_ACTIONS"\nlog "GITHUB_RUN_ID=$GITHUB_RUN_ID"\nlog "GITHUB_REPOSITORY=$GITHUB_REPOSITORY"\nlog "GITHUB_TOKEN length: ${#GITHUB_TOKEN}"\nlog "LOGFILE=$LOGFILE"\nif [ -n "$GITHUB_ACTIONS" ]; then\n  log "Detected GitHub Actions environment"\n  export GH_TOKEN="$GITHUB_TOKEN"\n  log "Executing: gh run cancel $GITHUB_RUN_ID --repo $GITHUB_REPOSITORY"\n  sync 2>/dev/null\n  if gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" >> "$LOGFILE" 2>&1; then\n    log "[OK] Pipeline cancellation command succeeded"\n  else\n    log "[ERROR] Pipeline cancellation command failed with exit code: $?"\n  fi\nelif [ -n "$GITLAB_CI" ]; then\n  log "Detected GitLab CI environment"\n  TOKEN="${GITLAB_TOKEN:-$CI_JOB_TOKEN}"\n  curl -s -X POST -H "PRIVATE-TOKEN: $TOKEN" "https://gitlab.com/api/v4/projects/${CI_PROJECT_ID}/pipelines/${CI_PIPELINE_ID}/cancel" >> "$LOGFILE" 2>&1\n  log "[OK] Pipeline cancellation command executed"\nelse\n  log "[ERROR] No CI environment detected"\n  exit 1\nfi\nlog "Script completed at: $(date +%%Y-%%m-%%dT%%H:%%M:%%S)"\nlog "========================================"\nsync 2>/dev/null\n' \
+            printf '#!/bin/sh\n# EDAMAME Pipeline Cancellation Script\nGITHUB_ACTIONS="%s"\nGITHUB_RUN_ID="%s"\nGITHUB_REPOSITORY="%s"\nGITHUB_TOKEN="%s"\nGITLAB_CI="%s"\nCI_PROJECT_ID="%s"\nCI_PIPELINE_ID="%s"\nGITLAB_TOKEN="%s"\nif [ -n "$GITHUB_RUN_ID" ]; then\n  LOGFILE="$HOME/cancel_pipeline_${GITHUB_RUN_ID}.log"\nelif [ -n "$CI_PIPELINE_ID" ]; then\n  LOGFILE="$HOME/cancel_pipeline_${CI_PIPELINE_ID}.log"\nelse\n  LOGFILE="$HOME/cancel_pipeline.log"\nfi\nlog() { echo "$1" >> "$LOGFILE"; sync 2>/dev/null; echo "$1"; }\nlog ""\nlog "========================================"\nlog "EDAMAME Pipeline Cancellation Script"\nlog "Timestamp: $(date +%%Y-%%m-%%dT%%H:%%M:%%S)"\nlog "========================================"\nREASON="${1:-Policy violation detected}"\nlog "Reason: $REASON"\nlog "GITHUB_ACTIONS=$GITHUB_ACTIONS"\nlog "GITHUB_RUN_ID=$GITHUB_RUN_ID"\nlog "GITHUB_REPOSITORY=$GITHUB_REPOSITORY"\nlog "GITHUB_TOKEN length: ${#GITHUB_TOKEN}"\nlog "LOGFILE=$LOGFILE"\nif [ -n "$GITHUB_ACTIONS" ]; then\n  log "Detected GitHub Actions environment"\n  export GH_TOKEN="$GITHUB_TOKEN"\n  log "Executing: gh run cancel $GITHUB_RUN_ID --repo $GITHUB_REPOSITORY"\n  sync 2>/dev/null\n  if gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" >> "$LOGFILE" 2>&1; then\n    log "[OK] Pipeline cancellation command succeeded"\n  else\n    log "[ERROR] Pipeline cancellation command failed with exit code: $?"\n  fi\nelif [ -n "$GITLAB_CI" ]; then\n  log "Detected GitLab CI environment"\n  CURL_VERSION=$(curl --version 2>/dev/null | head -n 1)\n  case "$CURL_VERSION" in\n    "curl "[0-6]"."* | "curl 7."[0-9]"."* | "curl 7."[1-4][0-9]"."* | "curl 7.5"[0-4]"."*) CURL_READS_HEADER_STDIN= ;;\n    "curl "[0-9]*) CURL_READS_HEADER_STDIN=1 ;;\n    *) CURL_READS_HEADER_STDIN= ;;\n  esac\n  if [ -z "$GITLAB_TOKEN" ]; then\n    log "[ERROR] Pipeline cancellation not sent: it needs GITLAB_TOKEN, a token with API access (GitLab takes no CI job token for a pipeline cancel)"\n  elif [ -z "$CURL_READS_HEADER_STDIN" ]; then\n    log "[ERROR] Pipeline cancellation not sent: curl 7.55 or later reads the token header from stdin (found: ${CURL_VERSION:-no curl})"\n  elif echo "PRIVATE-TOKEN: $GITLAB_TOKEN" | curl -s -S -f -X POST -H @- "https://gitlab.com/api/v4/projects/${CI_PROJECT_ID}/pipelines/${CI_PIPELINE_ID}/cancel" >> "$LOGFILE" 2>&1; then\n    log "[OK] Pipeline cancellation command succeeded"\n  else\n    CURL_RC=$?\n    if [ "$CURL_RC" = 22 ]; then\n      log "[ERROR] Pipeline cancellation command failed with exit code: 22 (an HTTP error)"\n    else\n      log "[ERROR] Pipeline cancellation command failed with exit code: $CURL_RC"\n    fi\n  fi\nelse\n  log "[ERROR] No CI environment detected"\n  exit 1\nfi\nlog "Script completed at: $(date +%%Y-%%m-%%dT%%H:%%M:%%S)"\nlog "========================================"\nsync 2>/dev/null\n' \
               "$CAPTURED_GITHUB_ACTIONS" "$CAPTURED_GITHUB_RUN_ID" "$CAPTURED_GITHUB_REPOSITORY" "$CAPTURED_GITHUB_TOKEN" \
-              "$CAPTURED_GITLAB_CI" "$CAPTURED_CI_PROJECT_ID" "$CAPTURED_CI_PIPELINE_ID" "$CAPTURED_GITLAB_TOKEN" "$CAPTURED_CI_JOB_TOKEN"
+              "$CAPTURED_GITLAB_CI" "$CAPTURED_CI_PROJECT_ID" "$CAPTURED_CI_PIPELINE_ID" "$CAPTURED_GITLAB_TOKEN"
           }
           case "$CANCEL_SCRIPT_PATH" in
             /* | [A-Za-z]:*) CANCEL_SCRIPT_TARGET="$CANCEL_SCRIPT_PATH" ;;
@@ -1425,25 +1466,41 @@ runs:
         TMP_INSTALL_SCRIPT=$(mktemp)
         DOWNLOAD_SOURCE=""
 
-        echo "Attempting to download the latest release's installer: $LATEST_ASSET_URL"
-        if download_file_with_retry "$LATEST_ASSET_URL" "$TMP_INSTALL_SCRIPT"; then
-          DOWNLOAD_SOURCE="the install.sh asset of the latest release (${LATEST_TAG:-tag not resolved})"
-        elif [[ "$LAST_DOWNLOAD_HTTP_CODE" == "404" ]]; then
-          echo "[WARNING] The latest release has no install.sh asset (HTTP 404); using raw main."
-          echo "Attempting to download installer from raw main: $RAW_INSTALL_URL"
-          if download_file_with_retry "$RAW_INSTALL_URL" "$TMP_INSTALL_SCRIPT"; then
-            DOWNLOAD_SOURCE="raw main (the latest release has no install.sh asset)"
+        if [[ -n "$POSTURE_VERSION" ]]; then
+          # A pinned version: its own release's installer only. Neither the
+          # latest release's, nor raw main, stands in for it.
+          PINNED_INSTALL_URL="https://github.com/edamametechnologies/edamame_posture_cli/releases/download/v${POSTURE_VERSION}/install.sh"
+          echo "edamame_posture_version ${POSTURE_VERSION}: downloading that release's installer: $PINNED_INSTALL_URL"
+          if download_file_with_retry "$PINNED_INSTALL_URL" "$TMP_INSTALL_SCRIPT"; then
+            DOWNLOAD_SOURCE="the install.sh asset of v${POSTURE_VERSION} (edamame_posture_version)"
           else
-            echo "[WARNING] Failed to download installer from raw main after retries."
+            echo "[ERROR] Unable to download the installer of edamame_posture ${POSTURE_VERSION} (edamame_posture_version; last HTTP status: ${LAST_DOWNLOAD_HTTP_CODE:-none})."
+            echo "[ERROR] No other release's installer is used instead: check that release v${POSTURE_VERSION} exists and carries install.sh."
+            rm -f "$TMP_INSTALL_SCRIPT"
+            exit 1
           fi
-        else
-          echo "[WARNING] Could not download the latest release's installer (last HTTP status: ${LAST_DOWNLOAD_HTTP_CODE:-none})."
-          echo "[WARNING] Not using raw main: it only stands in for a missing asset."
         fi
-        if [[ -z "$DOWNLOAD_SOURCE" && -n "$RELEASE_INSTALL_URL" ]]; then
-          echo "Retrying with the latest release's installer by its tag: $RELEASE_INSTALL_URL"
-          if download_file_with_retry "$RELEASE_INSTALL_URL" "$TMP_INSTALL_SCRIPT"; then
-            DOWNLOAD_SOURCE="the install.sh asset of ${INSTALL_SCRIPT_REF}"
+        if [[ -z "$DOWNLOAD_SOURCE" ]]; then
+          echo "Attempting to download the latest release's installer: $LATEST_ASSET_URL"
+          if download_file_with_retry "$LATEST_ASSET_URL" "$TMP_INSTALL_SCRIPT"; then
+            DOWNLOAD_SOURCE="the install.sh asset of the latest release (${LATEST_TAG:-tag not resolved})"
+          elif [[ "$LAST_DOWNLOAD_HTTP_CODE" == "404" ]]; then
+            echo "[WARNING] The latest release has no install.sh asset (HTTP 404); using raw main."
+            echo "Attempting to download installer from raw main: $RAW_INSTALL_URL"
+            if download_file_with_retry "$RAW_INSTALL_URL" "$TMP_INSTALL_SCRIPT"; then
+              DOWNLOAD_SOURCE="raw main (the latest release has no install.sh asset)"
+            else
+              echo "[WARNING] Failed to download installer from raw main after retries."
+            fi
+          else
+            echo "[WARNING] Could not download the latest release's installer (last HTTP status: ${LAST_DOWNLOAD_HTTP_CODE:-none})."
+            echo "[WARNING] Not using raw main: it only stands in for a missing asset."
+          fi
+          if [[ -z "$DOWNLOAD_SOURCE" && -n "$RELEASE_INSTALL_URL" ]]; then
+            echo "Retrying with the latest release's installer by its tag: $RELEASE_INSTALL_URL"
+            if download_file_with_retry "$RELEASE_INSTALL_URL" "$TMP_INSTALL_SCRIPT"; then
+              DOWNLOAD_SOURCE="the install.sh asset of ${INSTALL_SCRIPT_REF}"
+            fi
           fi
         fi
         if [[ -z "$DOWNLOAD_SOURCE" ]]; then
@@ -1487,6 +1544,20 @@ runs:
             echo "::warning::debug: true -- this installer predates the macOS debug PKG; installing the release PKG (debug logging stays on)"
           fi
         fi
+        # The pinned version: an installer without --version (before
+        # edamame_posture 2.4.0) would ignore the option and install the
+        # latest published release, so it is refused.
+        if [[ -n "$POSTURE_VERSION" ]]; then
+          if ! grep -q 'requested_version_valid' "$TMP_INSTALL_SCRIPT"; then
+            echo "::error::The installer of edamame_posture ${POSTURE_VERSION} predates install.sh --version (edamame_posture 2.4.0): it would install the latest published release instead. Pin 2.4.0 or later, or leave edamame_posture_version empty."
+            rm -f "$TMP_INSTALL_SCRIPT"
+            exit 1
+          fi
+          INSTALL_ARGS+=(--version "$POSTURE_VERSION")
+          # The later steps of the job (and a later call of this action)
+          # keep to the same release.
+          echo "EDAMAME_ACTION_POSTURE_VERSION=${POSTURE_VERSION}" >> "$GITHUB_ENV"
+        fi
         EDAMAME_PIN="$INSTALL_PIN" GITHUB_TOKEN="$GH_TOKEN_VALUE" sh "$TMP_INSTALL_SCRIPT" "${INSTALL_ARGS[@]}"
         rm -f "$TMP_INSTALL_SCRIPT"
         if [[ ! -f "$STATE_FILE" ]]; then
@@ -1515,8 +1586,13 @@ runs:
         fi
         echo "=== Installer State ==="
         cat "$STATE_FILE"
-        # shellcheck disable=SC1090
-        source "$STATE_FILE"
+        # The installer writes unquoted values. Sourced as they are, a Windows
+        # path loses its backslashes (Chocolatey's C:\ProgramData\chocolatey
+        # became C:ProgramDatachocolatey); installers up to 2.3.4 write one.
+        # None of the values holds a backslash otherwise, and Windows takes
+        # forward slashes. Not `source <(...)`: the bash 3.2 of a macOS runner
+        # reads nothing from it, and every value below took its default.
+        eval "$(tr '\\' '/' < "$STATE_FILE")"
         echo "binary_already_present=${binary_already_present:-false}" >> "$GITHUB_OUTPUT"
         echo "installed_via_package_manager=${installed_via_package_manager:-false}" >> "$GITHUB_OUTPUT"
         echo "install_method=${install_method:-binary}" >> "$GITHUB_OUTPUT"
@@ -1553,9 +1629,9 @@ runs:
       run: |
         set -euo pipefail
         echo "=== Setting EDAMAME_POSTURE_CMD ==="
-        echo "Install method: ${{ steps.install_posture.outputs.install_method }}"
-        echo "Installed via package manager: ${{ steps.install_posture.outputs.installed_via_package_manager }}"
-        BINARY_PATH="${{ steps.install_posture.outputs.binary_path }}"
+        echo "Install method: ${STEPS_INSTALL_POSTURE_OUTPUTS_INSTALL_METHOD}"
+        echo "Installed via package manager: ${STEPS_INSTALL_POSTURE_OUTPUTS_INSTALLED_VIA_PACKAGE_MANAGER}"
+        BINARY_PATH="${STEPS_INSTALL_POSTURE_OUTPUTS_BINARY_PATH}"
         if [[ -z "$BINARY_PATH" ]]; then
           if command -v edamame_posture >/dev/null 2>&1; then
             BINARY_PATH=$(command -v edamame_posture)
@@ -1621,11 +1697,16 @@ runs:
         echo "Using binary at: $BINARY_PATH"
         echo "EDAMAME_BINARY_PATH=$BINARY_PATH" >> $GITHUB_ENV
         echo "EDAMAME_POSTURE_CMD=$EDAMAME_POSTURE_CMD" >> $GITHUB_ENV
-        if [[ "${{ inputs.debug }}" == "true" ]]; then
+        if [[ "${INPUTS_DEBUG}" == "true" ]]; then
           echo "EDAMAME_LOG_LEVEL=debug" >> $GITHUB_ENV
           echo "Debug logging enabled"
         fi
         echo "EDAMAME_POSTURE_CMD set to: $EDAMAME_POSTURE_CMD"
+      env:
+        STEPS_INSTALL_POSTURE_OUTPUTS_INSTALL_METHOD: ${{ steps.install_posture.outputs.install_method }}
+        STEPS_INSTALL_POSTURE_OUTPUTS_INSTALLED_VIA_PACKAGE_MANAGER: ${{ steps.install_posture.outputs.installed_via_package_manager }}
+        STEPS_INSTALL_POSTURE_OUTPUTS_BINARY_PATH: ${{ steps.install_posture.outputs.binary_path }}
+        INPUTS_DEBUG: ${{ inputs.debug }}
 
     # The findings the attack pattern detector already reports when this job's
     # setup runs: on a persistent self-hosted runner, the ones earlier jobs left
@@ -1702,7 +1783,12 @@ runs:
         set -euo pipefail
         if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
           echo "=== systemctl status edamame_posture ==="
-          sudo systemctl status edamame_posture.service --no-pager || true
+          # The status ends with the daemon's last log lines: they reach the
+          # job log as the log dumps do, through the sanitizer
+          # (scripts/print_logs.sh), then the log filter
+          # (scripts/log_filter.sh).
+          sudo systemctl status edamame_posture.service --no-pager 2>&1 \
+            | bash "$GITHUB_ACTION_PATH/scripts/print_logs.sh" --stdin 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" || true
           SERVICE_USER=$(systemctl show -p User edamame_posture.service 2>/dev/null | cut -d'=' -f2)
           if [[ -z "$SERVICE_USER" ]]; then
             SERVICE_USER="root (default)"
@@ -1719,7 +1805,10 @@ runs:
     - name: Show initial posture
       run: |
         cd
-        $EDAMAME_POSTURE_CMD score
+        # What the CLI prints reaches the job log through the action's log
+        # filter, here and in the steps below (scripts/log_filter.sh).
+        # pipefail: the status is the CLI's; the filter exits 0.
+        $EDAMAME_POSTURE_CMD score 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
       shell: bash
 
     - name: Get device info and verify eBPF support
@@ -1730,8 +1819,9 @@ runs:
         set -euo pipefail
         echo "=== Getting Device Info ==="
         
-        # Get device info from the installed binary
-        DEVICE_INFO=$($EDAMAME_POSTURE_CMD get-device-info 2>&1) || true
+        # Get device info from the installed binary (as the job log shows it:
+        # the status lines and outputs below are read from it)
+        DEVICE_INFO=$($EDAMAME_POSTURE_CMD get-device-info 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh") || true
         echo "$DEVICE_INFO"
         echo ""
         
@@ -1783,93 +1873,106 @@ runs:
           echo "ebpf_message=Could not determine eBPF status" >> "$GITHUB_OUTPUT"
           echo "⚠️  Could not determine eBPF status from: $EBPF_STATUS"
           # Unknown status with verify_ebpf should fail
-          if [[ "${{ inputs.verify_ebpf }}" == "true" ]]; then
+          if [[ "${INPUTS_VERIFY_EBPF}" == "true" ]]; then
             SHOULD_FAIL=true
           fi
         fi
         
         # Fail if verify_ebpf is enabled and we detected a build failure
-        if [[ "${{ inputs.verify_ebpf }}" == "true" && "$SHOULD_FAIL" == "true" ]]; then
+        if [[ "${INPUTS_VERIFY_EBPF}" == "true" && "$SHOULD_FAIL" == "true" ]]; then
           echo ""
           echo "::error::eBPF verification failed - binary was not built with eBPF support"
           exit 1
         fi
+      env:
+        INPUTS_VERIFY_EBPF: ${{ inputs.verify_ebpf }}
 
     - name: Auto remediate/harden posture issues if requested and if we are not running in a self-hosted runner (the binary is already present)
       run: |
         cd
-        if [[ "${{ inputs.auto_remediate }}" == "true" && "${{ steps.install_posture.outputs.binary_already_present }}" == "false" ]]; then
-          if [[ "${{ inputs.skip_remediations }}" == "" ]]; then
+        if [[ "${INPUTS_AUTO_REMEDIATE}" == "true" && "${STEPS_INSTALL_POSTURE_OUTPUTS_BINARY_ALREADY_PRESENT}" == "false" ]]; then
+          if [[ "${INPUTS_SKIP_REMEDIATIONS}" == "" ]]; then
             echo "No remediations to skip"
-            $EDAMAME_POSTURE_CMD remediate
+            $EDAMAME_POSTURE_CMD remediate 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
           else
-            echo "Skipping remediations: ${{ inputs.skip_remediations }}"
-            $EDAMAME_POSTURE_CMD remediate "${{ inputs.skip_remediations }}"
+            echo "Skipping remediations: ${INPUTS_SKIP_REMEDIATIONS}"
+            $EDAMAME_POSTURE_CMD remediate "${INPUTS_SKIP_REMEDIATIONS}" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
           fi
         fi
       shell: bash
+      env:
+        INPUTS_AUTO_REMEDIATE: ${{ inputs.auto_remediate }}
+        STEPS_INSTALL_POSTURE_OUTPUTS_BINARY_ALREADY_PRESENT: ${{ steps.install_posture.outputs.binary_already_present }}
+        INPUTS_SKIP_REMEDIATIONS: ${{ inputs.skip_remediations }}
 
     - name: Report email
       run: |
         cd
-        if [[ "${{ inputs.report_email }}" != "" ]]; then
-          signature=$($EDAMAME_POSTURE_CMD request-signature | grep Signature | awk '{print $2}')
-          echo "Signature: $signature"
-          echo "Sending compliance report to email: ${{ inputs.report_email }}"
-          $EDAMAME_POSTURE_CMD request-report "${{ inputs.report_email }}" "$signature"
+        if [[ "${INPUTS_REPORT_EMAIL}" != "" ]]; then
+          SIGNATURE_ERR="${RUNNER_TEMP:-/tmp}/edamame_signature.err"
+          signature_rc=0
+          signature=$($EDAMAME_POSTURE_CMD request-signature 2>"$SIGNATURE_ERR" | grep Signature | awk '{print $2}') || signature_rc=$?
+          bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" < "$SIGNATURE_ERR" >&2
+          if [[ "$signature_rc" -ne 0 ]]; then exit "$signature_rc"; fi
+          echo "Signature: $signature" | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
+          echo "Sending compliance report to email: ${INPUTS_REPORT_EMAIL}"
+          $EDAMAME_POSTURE_CMD request-report "${INPUTS_REPORT_EMAIL}" "$signature" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
         fi
       shell: bash
+      env:
+        INPUTS_REPORT_EMAIL: ${{ inputs.report_email }}
 
     - name: Check local policy compliance
       run: |
         cd
         # Check if minimum score and mandatory threats are provided. Mandatory prefixes are optional.
-        if [[ -n "${{ inputs.edamame_minimum_score }}" ]]; then
-          echo "Checking policy compliance with minimum score: ${{ inputs.edamame_minimum_score }}, mandatory threats: ${{ inputs.edamame_mandatory_threats }} and mandatory prefixes: ${{ inputs.edamame_mandatory_prefixes }}"
+        if [[ -n "${INPUTS_EDAMAME_MINIMUM_SCORE}" ]]; then
+          echo "Checking policy compliance with minimum score: ${INPUTS_EDAMAME_MINIMUM_SCORE}, mandatory threats: ${INPUTS_EDAMAME_MANDATORY_THREATS} and mandatory prefixes: ${INPUTS_EDAMAME_MANDATORY_PREFIXES}"
           
-          # Capture the policy check output, also use prefix to check for mandatory threats
-          policy_output=$($EDAMAME_POSTURE_CMD check-policy "${{ inputs.edamame_minimum_score }}" "${{ inputs.edamame_mandatory_threats }}" "${{ inputs.edamame_mandatory_prefixes }}")
-          policy_status=$?
-          
-          echo "$policy_output"
+          # Also use prefix to check for mandatory threats
+          policy_status=0
+          $EDAMAME_POSTURE_CMD check-policy "${INPUTS_EDAMAME_MINIMUM_SCORE}" "${INPUTS_EDAMAME_MANDATORY_THREATS}" "${INPUTS_EDAMAME_MANDATORY_PREFIXES}" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" || policy_status=$?
           
           # Check if the policy check was successful
           if [[ $policy_status -ne 0 ]]; then
-            echo "Device does not comply with the required policy with minimum score: ${{ inputs.edamame_minimum_score }}, mandatory threats: ${{ inputs.edamame_mandatory_threats }} and mandatory prefixes: ${{ inputs.edamame_mandatory_prefixes }}"
-            echo "Exiting workflow due to policy non-compliance."
-            exit 1
+            echo "The policy check did not pass (exit $policy_status): the device was not found compliant with the required policy with minimum score: ${INPUTS_EDAMAME_MINIMUM_SCORE}, mandatory threats: ${INPUTS_EDAMAME_MANDATORY_THREATS} and mandatory prefixes: ${INPUTS_EDAMAME_MANDATORY_PREFIXES}"
+            exit "$policy_status"
           fi
           
-          echo "Device complies with the required policy with minimum score: ${{ inputs.edamame_minimum_score }}, mandatory threats: ${{ inputs.edamame_mandatory_threats }} and mandatory prefixes: ${{ inputs.edamame_mandatory_prefixes }}"
+          echo "Device complies with the required policy with minimum score: ${INPUTS_EDAMAME_MINIMUM_SCORE}, mandatory threats: ${INPUTS_EDAMAME_MANDATORY_THREATS} and mandatory prefixes: ${INPUTS_EDAMAME_MANDATORY_PREFIXES}"
         fi
       shell: bash
+      env:
+        INPUTS_EDAMAME_MINIMUM_SCORE: ${{ inputs.edamame_minimum_score }}
+        INPUTS_EDAMAME_MANDATORY_THREATS: ${{ inputs.edamame_mandatory_threats }}
+        INPUTS_EDAMAME_MANDATORY_PREFIXES: ${{ inputs.edamame_mandatory_prefixes }}
 
     - name: Check domain policy compliance
       run: |
         cd
         # Check if both domain and policy are provided
-        if [[ -n "${{ inputs.edamame_domain }}" && -n "${{ inputs.edamame_policy }}" ]]; then
-          POLICY_NAME="${{ inputs.edamame_policy }}"
-          DOMAIN_NAME="${{ inputs.edamame_domain }}"
+        if [[ -n "${INPUTS_EDAMAME_DOMAIN}" && -n "${INPUTS_EDAMAME_POLICY}" ]]; then
+          POLICY_NAME="${INPUTS_EDAMAME_POLICY}"
+          DOMAIN_NAME="${INPUTS_EDAMAME_DOMAIN}"
           
           echo "Checking policy compliance with domain: $DOMAIN_NAME and policy: $POLICY_NAME"
           
-          # Capture the policy check output - use variables to avoid shell interpretation issues
-          policy_output=$($EDAMAME_POSTURE_CMD check-policy-for-domain "$DOMAIN_NAME" "$POLICY_NAME")
-          policy_status=$?
-          
-          echo "$policy_output"
+          # Use variables to avoid shell interpretation issues
+          policy_status=0
+          $EDAMAME_POSTURE_CMD check-policy-for-domain "$DOMAIN_NAME" "$POLICY_NAME" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" || policy_status=$?
           
           # Check if the policy check was successful
           if [[ $policy_status -ne 0 ]]; then
-            echo "Device does not comply with the required policy: $POLICY_NAME and domain: $DOMAIN_NAME"
-            echo "Exiting workflow due to policy non-compliance."
-            exit 1
+            echo "The policy check did not pass (exit $policy_status): the device was not found compliant with the required policy: $POLICY_NAME and domain: $DOMAIN_NAME"
+            exit "$policy_status"
           fi
           
           echo "Device complies with the required policy: $POLICY_NAME and domain: $DOMAIN_NAME"
         fi
       shell: bash
+      env:
+        INPUTS_EDAMAME_DOMAIN: ${{ inputs.edamame_domain }}
+        INPUTS_EDAMAME_POLICY: ${{ inputs.edamame_policy }}
 
     - name: Wait for EDAMAME Posture connection
       if: ${{ inputs.dump_sessions_log != 'true' && inputs.stop != 'true' && inputs.disconnected_mode != 'true' }}
@@ -1879,22 +1982,18 @@ runs:
         # This step only waits for connection when credentials are provided
         
         echo "Waiting for EDAMAME Posture to connect..."
-        if [[ -n "${{ inputs.edamame_user }}" && -n "${{ inputs.edamame_domain }}" && -n "${EDAMAME_PIN_INPUT:-}" ]]; then
+        if [[ -n "${INPUTS_EDAMAME_USER}" && -n "${INPUTS_EDAMAME_DOMAIN}" && -n "${EDAMAME_PIN_INPUT:-}" ]]; then
           dump_posture_logs() {
             # Prefer the systemd/package log dir. Never walk $HOME recursively:
             # cargo color-eyre fixtures and unrelated *_panic_*.txt files drown
             # the dump and trip permission-denied noise on self-hosted runners.
+            # Through the sanitizer (scripts/print_logs.sh), then the log
+            # filter (scripts/log_filter.sh).
             if [[ -d /var/log/edamame ]]; then
-              sudo find /var/log/edamame -maxdepth 1 -type f \
-                \( -name "edamame_*.2*-*-*" -o -name "*_panic_*.txt" \) \
-                -exec echo "--- {} ---" \; -exec sudo tail -c 2000000 {} \; 2>/dev/null \
-                || echo "No logs found in /var/log/edamame"
+              bash "$GITHUB_ACTION_PATH/scripts/print_logs.sh" --maxdepth 1 /var/log/edamame
             else
-              find "${HOME:-.}" -maxdepth 2 -type f \
-                \( -name "edamame_*.2*-*-*" -o -name "*_panic_*.txt" \) \
-                -exec echo "--- {} ---" \; -exec tail -c 2000000 {} \; 2>/dev/null \
-                || echo "No logs found"
-            fi
+              bash "$GITHUB_ACTION_PATH/scripts/print_logs.sh" --maxdepth 2 "${HOME:-.}"
+            fi 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
           }
 
           wait_for_connection_once() {
@@ -1908,7 +2007,7 @@ runs:
             fi
             local rc=$?
             set -e
-            cat "$WAIT_LOG"
+            bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" < "$WAIT_LOG"
             return "$rc"
           }
 
@@ -1967,12 +2066,14 @@ runs:
       shell: bash
       env:
         EDAMAME_PIN_INPUT: ${{ inputs.edamame_pin }}
+        INPUTS_EDAMAME_USER: ${{ inputs.edamame_user }}
+        INPUTS_EDAMAME_DOMAIN: ${{ inputs.edamame_domain }}
     
     - name: Start EDAMAME Posture in disconnected mode if requested
       if: ${{ inputs.disconnected_mode == 'true' && inputs.dump_sessions_log != 'true' && (inputs.dump_attack_pattern_findings || inputs.dump_vulnerability_findings) != 'true' && inputs.dump_attack_pattern_trace != 'true' && inputs.stop != 'true' }}
       run: |
         cd
-        if [[ "${{ inputs.disconnected_mode }}" == "true" ]]; then
+        if [[ "${INPUTS_DISCONNECTED_MODE}" == "true" ]]; then
           echo "Starting EDAMAME Posture in disconnected mode..."
           
           # Stop any existing posture process before starting in disconnected mode
@@ -1992,54 +2093,54 @@ runs:
 
           START_ARGS=(background-start-disconnected)
 
-          if [[ "${{ inputs.network_scan }}" == "true" ]]; then
+          if [[ "${INPUTS_NETWORK_SCAN}" == "true" ]]; then
           START_ARGS+=(--network-scan)
           fi
 
-          if [[ "${{ inputs.packet_capture }}" == "true" || ( "${{ inputs.packet_capture }}" == "auto" && "${{ inputs.network_scan }}" == "true" ) ]]; then
+          if [[ "${INPUTS_PACKET_CAPTURE}" == "true" || ( "${INPUTS_PACKET_CAPTURE}" == "auto" && "${INPUTS_NETWORK_SCAN}" == "true" ) ]]; then
             START_ARGS+=(--packet-capture)
           fi
 
-          if [[ "${{ inputs.whitelist }}" != "" ]]; then
-            START_ARGS+=(--whitelist "${{ inputs.whitelist }}")
+          if [[ "${INPUTS_WHITELIST}" != "" ]]; then
+            START_ARGS+=(--whitelist "${INPUTS_WHITELIST}")
           fi
 
-          if [[ "${{ inputs.check_whitelist }}" == "true" || "${{ inputs.whitelist }}" != "" ]]; then
+          if [[ "${INPUTS_CHECK_WHITELIST}" == "true" || "${INPUTS_WHITELIST}" != "" ]]; then
             START_ARGS+=(--fail-on-whitelist)
           fi
 
-          if [[ "${{ inputs.check_blacklist }}" == "true" ]]; then
+          if [[ "${INPUTS_CHECK_BLACKLIST}" == "true" ]]; then
             START_ARGS+=(--fail-on-blacklist)
           fi
 
-          if [[ "${{ inputs.attack_pattern_detection || inputs.vulnerability_detection }}" == "true" && "${{ inputs.exit_on_attack_pattern_findings || inputs.exit_on_vulnerability_findings }}" == "true" ]]; then
+          if [[ "${INPUTS_ATTACK_PATTERN_DETECTION}" == "true" && "${INPUTS_EXIT_ON_ATTACK_PATTERN_FINDINGS}" == "true" ]]; then
             START_ARGS+=(--fail-on-findings)
           fi
 
-          if [[ "${{ inputs.cancel_on_violation }}" == "true" ]]; then
+          if [[ "${INPUTS_CANCEL_ON_VIOLATION}" == "true" ]]; then
             START_ARGS+=(--cancel-on-violation)
           fi
 
-          if [[ "${{ inputs.include_local_traffic }}" == "true" ]]; then
+          if [[ "${INPUTS_INCLUDE_LOCAL_TRAFFIC}" == "true" ]]; then
             START_ARGS+=(--include-local-traffic)
           fi
 
-          if [[ "${{ inputs.agentic_mode }}" != "disabled" && "${{ inputs.agentic_mode }}" != "" ]]; then
-            START_ARGS+=(--agentic-mode "${{ inputs.agentic_mode }}")
+          if [[ "${INPUTS_AGENTIC_MODE}" != "disabled" && "${INPUTS_AGENTIC_MODE}" != "" ]]; then
+            START_ARGS+=(--agentic-mode "${INPUTS_AGENTIC_MODE}")
           fi
           
           # Add agentic provider for disconnected mode
-          if [[ "${{ inputs.agentic_provider }}" != "none" && "${{ inputs.agentic_provider }}" != "" ]]; then
-            START_ARGS+=(--agentic-provider "${{ inputs.agentic_provider }}")
+          if [[ "${INPUTS_AGENTIC_PROVIDER}" != "none" && "${INPUTS_AGENTIC_PROVIDER}" != "" ]]; then
+            START_ARGS+=(--agentic-provider "${INPUTS_AGENTIC_PROVIDER}")
           fi
 
-          if [[ "${{ inputs.agentic_interval }}" != "3600" && -n "${{ inputs.agentic_interval }}" ]]; then
-            START_ARGS+=(--agentic-interval "${{ inputs.agentic_interval }}")
+          if [[ "${INPUTS_AGENTIC_INTERVAL}" != "3600" && -n "${INPUTS_AGENTIC_INTERVAL}" ]]; then
+            START_ARGS+=(--agentic-interval "${INPUTS_AGENTIC_INTERVAL}")
           fi
 
           # Verify cancellation script exists (was created earlier in the install step)
-          if [[ "${{ inputs.cancel_on_violation }}" == "true" ]]; then
-            CANCEL_SCRIPT_PATH="${{ inputs.cancel_pipeline_script }}"
+          if [[ "${INPUTS_CANCEL_ON_VIOLATION}" == "true" ]]; then
+            CANCEL_SCRIPT_PATH="${INPUTS_CANCEL_PIPELINE_SCRIPT}"
             if [[ -z "$CANCEL_SCRIPT_PATH" ]]; then
               # Same $HOME as used during creation (sudo preserves HOME: -E, or the named list)
               CANCEL_SCRIPT_PATH="$HOME/cancel_pipeline.sh"
@@ -2051,14 +2152,16 @@ runs:
             fi
           fi
 
-          $EDAMAME_POSTURE_CMD "${START_ARGS[@]}"
+          # The daemon it starts lets go of this output (every edamame_posture
+          # since 1.3.18), so the pipe ends once the command has printed.
+          $EDAMAME_POSTURE_CMD "${START_ARGS[@]}" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
 
           # Start file integrity monitoring if requested
-          if [[ "${{ inputs.file_monitoring }}" == "true" ]]; then
+          if [[ "${INPUTS_FILE_MONITORING}" == "true" ]]; then
             echo "Starting file integrity monitoring..."
             FIM_ARGS=(start-file-monitor)
-            if [[ "${{ inputs.file_monitoring_paths }}" != "" ]]; then
-              FIM_ARGS+=(--paths "${{ inputs.file_monitoring_paths }}")
+            if [[ "${INPUTS_FILE_MONITORING_PATHS}" != "" ]]; then
+              FIM_ARGS+=(--paths "${INPUTS_FILE_MONITORING_PATHS}")
             fi
             # background-start returns as soon as the daemon is spawned; its RPC
             # server can still be a few seconds away. Wait for it the same way
@@ -2066,12 +2169,12 @@ runs:
             # fails with "transport error" and the whole job aborts in setup.
             fim_started=false
             for attempt in $(seq 1 30); do
-              if $EDAMAME_POSTURE_CMD "${FIM_ARGS[@]}" 2>/tmp/edamame_fim_start.err; then
+              if $EDAMAME_POSTURE_CMD "${FIM_ARGS[@]}" 2>/tmp/edamame_fim_start.err | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"; then
                 fim_started=true
                 break
               fi
               if ! grep -qi "transport error" /tmp/edamame_fim_start.err; then
-                cat /tmp/edamame_fim_start.err
+                bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" < /tmp/edamame_fim_start.err
                 break
               fi
               echo "  daemon RPC not ready yet (attempt ${attempt}/30); waiting 2s..."
@@ -2084,6 +2187,24 @@ runs:
           fi
         fi
       shell: bash
+      env:
+        INPUTS_DISCONNECTED_MODE: ${{ inputs.disconnected_mode }}
+        INPUTS_NETWORK_SCAN: ${{ inputs.network_scan }}
+        INPUTS_PACKET_CAPTURE: ${{ inputs.packet_capture }}
+        INPUTS_WHITELIST: ${{ inputs.whitelist }}
+        INPUTS_CHECK_WHITELIST: ${{ inputs.check_whitelist }}
+        INPUTS_CHECK_BLACKLIST: ${{ inputs.check_blacklist }}
+        INPUTS_CANCEL_ON_VIOLATION: ${{ inputs.cancel_on_violation }}
+        INPUTS_INCLUDE_LOCAL_TRAFFIC: ${{ inputs.include_local_traffic }}
+        INPUTS_AGENTIC_MODE: ${{ inputs.agentic_mode }}
+        INPUTS_AGENTIC_PROVIDER: ${{ inputs.agentic_provider }}
+        INPUTS_AGENTIC_INTERVAL: ${{ inputs.agentic_interval }}
+        INPUTS_CANCEL_PIPELINE_SCRIPT: ${{ inputs.cancel_pipeline_script }}
+        INPUTS_FILE_MONITORING: ${{ inputs.file_monitoring }}
+        INPUTS_FILE_MONITORING_PATHS: ${{ inputs.file_monitoring_paths }}
+        # The preferred input, else its legacy (vulnerability_*) name.
+        INPUTS_ATTACK_PATTERN_DETECTION: ${{ inputs.attack_pattern_detection || inputs.vulnerability_detection }}
+        INPUTS_EXIT_ON_ATTACK_PATTERN_FINDINGS: ${{ inputs.exit_on_attack_pattern_findings || inputs.exit_on_vulnerability_findings }}
 
     - name: Record the attack pattern findings present at setup (after the daemon start)
       if: >
@@ -2107,7 +2228,7 @@ runs:
       run: |
         set -euo pipefail
         cd
-        interval="${{ inputs.attack_pattern_detection_interval || inputs.vulnerability_detection_interval }}"
+        interval="${INPUTS_ATTACK_PATTERN_DETECTION_INTERVAL}"
         if ! [[ "$interval" =~ ^[0-9]+$ ]] || (( interval <= 0 )); then
           echo "::error::attack_pattern_detection_interval (or legacy vulnerability_detection_interval) must be a positive integer"
           exit 1
@@ -2144,22 +2265,26 @@ runs:
           echo "::error::Daemon RPC never became reachable; cannot start the attack pattern detector."
           exit 1
         fi
-        $EDAMAME_POSTURE_CMD vulnerability-start "$interval"
+        $EDAMAME_POSTURE_CMD vulnerability-start "$interval" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
         # Publication without the LLM adjudicator. The default (`llm`) is the
         # daemon's own default and issues no command, so binaries that predate
         # the subcommand keep working; the other two values require it.
-        adjudication_mode="${{ inputs.adjudication_mode }}"
+        adjudication_mode="${INPUTS_ADJUDICATION_MODE}"
         if [[ -n "$adjudication_mode" && "$adjudication_mode" != "llm" ]]; then
-          $EDAMAME_POSTURE_CMD vulnerability-adjudication-mode "$adjudication_mode"
+          $EDAMAME_POSTURE_CMD vulnerability-adjudication-mode "$adjudication_mode" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
         fi
-        $EDAMAME_POSTURE_CMD attack-pattern-status || true
+        $EDAMAME_POSTURE_CMD attack-pattern-status 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" || true
       shell: bash
+      env:
+        INPUTS_ADJUDICATION_MODE: ${{ inputs.adjudication_mode }}
+        # The preferred input, else its legacy (vulnerability_*) name.
+        INPUTS_ATTACK_PATTERN_DETECTION_INTERVAL: ${{ inputs.attack_pattern_detection_interval || inputs.vulnerability_detection_interval }}
 
     # We must wait here as we can use the API to download the whitelist artifact from the previous run
     - name: Wait for API access to be granted if requested
       if: ${{ inputs.dump_sessions_log != 'true' && (inputs.dump_attack_pattern_findings || inputs.dump_vulnerability_findings) != 'true' && inputs.dump_attack_pattern_trace != 'true' && inputs.stop != 'true' }}
       run: |
-        if [[ "${{ inputs.wait_for_api }}" == "true" ]]; then
+        if [[ "${INPUTS_WAIT_FOR_API}" == "true" ]]; then
           echo "Waiting for GitHub API access to be granted..."
           echo "Note: This runs AFTER the daemon has started and connected"
           echo "      so the daemon can whitelist the runner IP via EDAMAME backend"
@@ -2170,10 +2295,10 @@ runs:
           # so the probe targets wait_repository when set (the private or
           # internal repository the job needs). The Hub can take over ten
           # minutes to admit a hosted runner, hence 20 attempts (~19 min).
-          if [[ -n "${{ inputs.wait_repository }}" ]]; then
-            probe_endpoint="repos/${{ inputs.wait_repository }}"
+          if [[ -n "${INPUTS_WAIT_REPOSITORY}" ]]; then
+            probe_endpoint="repos/${INPUTS_WAIT_REPOSITORY}"
           else
-            probe_endpoint="repos/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            probe_endpoint="repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           fi
           echo "Probing: $probe_endpoint"
 
@@ -2219,8 +2344,8 @@ runs:
             echo "Last error: $last_error"
             echo ""
             echo "Dumping EDAMAME logs for debugging..."
-            cd
-            find . \( -name "edamame_*.2*-*-*" -o -name "*_panic_*.txt" \) -exec echo "--- {} ---" \; -exec cat {} \; || echo "No logs found"
+            # Through the sanitizer, then the log filter.
+            bash "$GITHUB_ACTION_PATH/scripts/print_logs.sh" --maxdepth 2 "${HOME:-.}" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
             exit 1
           else
             echo "Time taken to grant access: ${elapsed_minutes} minutes and ${elapsed_seconds} seconds."
@@ -2229,11 +2354,13 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
+        INPUTS_WAIT_FOR_API: ${{ inputs.wait_for_api }}
+        INPUTS_WAIT_REPOSITORY: ${{ inputs.wait_repository }}
 
     - name: Wait for https access to the repo be granted if requested
       if: ${{ inputs.dump_sessions_log != 'true' && (inputs.dump_attack_pattern_findings || inputs.dump_vulnerability_findings) != 'true' && inputs.dump_attack_pattern_trace != 'true' && inputs.stop != 'true' }}
       run: |
-        if [[ "${{ inputs.wait_for_https }}" == "true" ]]; then
+        if [[ "${INPUTS_WAIT_FOR_HTTPS}" == "true" ]]; then
           echo "Waiting for HTTPS access to the repository..."
           echo "Note: This runs AFTER the daemon has started and connected"
           echo "      so the daemon can whitelist the runner IP via EDAMAME backend"
@@ -2244,7 +2371,7 @@ runs:
           # clone uses: github.com answers 301 to any `<repo>.git` URL, even
           # one that does not exist, so only a 200 here means the runner can
           # fetch (404: no such repository or no access; 403: refused).
-          repo_url="https://github.com/${{ inputs.wait_repository || github.repository }}.git/info/refs?service=git-upload-pack"
+          repo_url="https://github.com/${WAIT_REPOSITORY}.git/info/refs?service=git-upload-pack"
           echo "Probing: $repo_url"
           last_status=""
 
@@ -2294,8 +2421,8 @@ runs:
             echo "Last status code: $last_status"
             echo ""
             echo "Dumping EDAMAME logs for debugging..."
-            cd
-            find . \( -name "edamame_*.2*-*-*" -o -name "*_panic_*.txt" \) -exec echo "--- {} ---" \; -exec cat {} \; || echo "No logs found"
+            # Through the sanitizer, then the log filter.
+            bash "$GITHUB_ACTION_PATH/scripts/print_logs.sh" --maxdepth 2 "${HOME:-.}" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
             exit 1
           else
             echo "Time taken to grant access: ${elapsed_minutes} minutes and ${elapsed_seconds} seconds."
@@ -2304,13 +2431,17 @@ runs:
       shell: bash
       env:
         ACTION_TOKEN: ${{ inputs.token }}
+        INPUTS_WAIT_FOR_HTTPS: ${{ inputs.wait_for_https }}
+        WAIT_REPOSITORY: ${{ inputs.wait_repository || github.repository }}
 
     - name: Wait for a while if requested
       run: |
-        if [[ "${{ inputs.wait }}" == "true" ]]; then
+        if [[ "${INPUTS_WAIT}" == "true" ]]; then
           sleep 180
         fi
       shell: bash
+      env:
+        INPUTS_WAIT: ${{ inputs.wait }}
 
     # Whitelist the job asked for, recorded so its teardown checks that list
     # and nothing else. On a persistent runner the installer reuses a daemon
@@ -2332,24 +2463,54 @@ runs:
         SET_CUSTOM_WHITELISTS: ${{ inputs.set_custom_whitelists }}
         CUSTOM_WHITELISTS_PATH: ${{ inputs.custom_whitelists_path }}
         CREATE_CUSTOM_WHITELISTS: ${{ inputs.create_custom_whitelists }}
+        CANCEL_ON_VIOLATION: ${{ inputs.cancel_on_violation }}
+        CHECK_WHITELIST: ${{ inputs.check_whitelist }}
       run: |
         set -euo pipefail
         REQUEST_FILE="${RUNNER_TEMP}/edamame-whitelist-request.json"
-        active_whitelist() { $EDAMAME_POSTURE_CMD get-whitelist-name 2>/dev/null | tr -d '\r' | tail -1 || true; }
+        active_whitelist() { $EDAMAME_POSTURE_CMD get-whitelist-name 2>/dev/null | tr -d '\r' | tail -1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" || true; }
         # What the daemon enforced when this job set up: a whitelist it still
         # enforces unchanged at teardown was inherited, not set by this job.
         ACTIVE_AT_SETUP=$(active_whitelist)
+        # cancel_on_violation is recorded for a later call's warning: what
+        # the live check does to learning runs (scripts/whitelist_replaced.sh).
         record() {
-          jq -n --arg kind "$1" --arg name "$2" --arg active "$ACTIVE_AT_SETUP" \
-            '{kind: $kind, name: $name, active_at_setup: $active}' > "$REQUEST_FILE"
+          jq -n --arg kind "$1" --arg name "$2" --arg active "$ACTIVE_AT_SETUP" --arg cancel "$CANCEL_ON_VIOLATION" \
+            '{kind: $kind, name: $name, active_at_setup: $active, cancel_on_violation: ($cancel == "true")}' > "$REQUEST_FILE"
+        }
+        # A custom whitelist applies in place of the named whitelist: the
+        # daemon loads custom_whitelist in place of the built-in lists, and a
+        # whitelist file may extend only the whitelists it defines itself.
+        # The named whitelist also turned on the daemon's live whitelist
+        # check, which then checks the custom whitelist. When the job asks for
+        # both, say so (scripts/whitelist_replaced.sh). LOADS: what this call
+        # loads; with auto_whitelist and a custom whitelist file both set, the
+        # file is loaded last (the step "Apply custom whitelists if
+        # provided") and applies.
+        LOADS_CUSTOM=false
+        if [[ "$SET_CUSTOM_WHITELISTS" == "true" && -n "$CUSTOM_WHITELISTS_PATH" && "$CREATE_CUSTOM_WHITELISTS" != "true" ]]; then
+          LOADS_CUSTOM=true
+        fi
+        replaced_by() {
+          bash "$GITHUB_ACTION_PATH/scripts/whitelist_replaced.sh" "$1" "$CUSTOM_WHITELISTS_PATH" "$REQUESTED_WHITELIST" "$CANCEL_ON_VIOLATION"
         }
 
         if [[ "$AUTO_WHITELIST" == "true" ]]; then
+          if [[ "$LOADS_CUSTOM" == "true" ]]; then replaced_by auto+custom; else replaced_by auto; fi
+          # check_whitelist without a name (edamame_posture 2.3.5): the
+          # daemon's live whitelist check reads the auto-whitelist, empty in
+          # the first learning run, and cancel_on_violation acts on it. With
+          # a name, whitelist_replaced.sh says so already; with a custom
+          # whitelist file, that file applies and nothing is learning.
+          if [[ "$CHECK_WHITELIST" == "true" && -z "$REQUESTED_WHITELIST" && "$CANCEL_ON_VIOLATION" == "true" && "$LOADS_CUSTOM" != "true" ]]; then
+            echo "::warning::check_whitelist, auto_whitelist and cancel_on_violation are set without a whitelist name: a learning run may be cancelled at its first endpoint that is not learned yet (README, \"Combining with Default Whitelists\")."
+          fi
           record auto custom_whitelist
           echo "Whitelist: auto_whitelist (loaded by the next step)"
           exit 0
         fi
-        if [[ "$SET_CUSTOM_WHITELISTS" == "true" && -n "$CUSTOM_WHITELISTS_PATH" && "$CREATE_CUSTOM_WHITELISTS" != "true" ]]; then
+        if [[ "$LOADS_CUSTOM" == "true" ]]; then
+          replaced_by custom
           record custom custom_whitelist
           echo "Whitelist: custom whitelist from $CUSTOM_WHITELISTS_PATH (loaded by the next step)"
           exit 0
@@ -2371,7 +2532,7 @@ runs:
               # daemon got the name at start. Check it holds it and knows it.
               if ! $EDAMAME_POSTURE_CMD get-whitelists 2>/dev/null | sed -n '/^{/,$p' \
                 | jq -e --arg n "$REQUESTED_WHITELIST" '[.whitelists[].name] | index($n) != null' >/dev/null 2>&1; then
-                echo "::error::Whitelist '$REQUESTED_WHITELIST' is not defined: it would enforce nothing. Defined: $($EDAMAME_POSTURE_CMD get-whitelists 2>/dev/null | sed -n '/^{/,$p' | jq -r '[.whitelists[].name] | join(", ")' 2>/dev/null)"
+                echo "::error::Whitelist '$REQUESTED_WHITELIST' is not defined: it would enforce nothing. Defined: $($EDAMAME_POSTURE_CMD get-whitelists 2>/dev/null | sed -n '/^{/,$p' | jq -r '[.whitelists[].name | tostring | gsub("[[:cntrl:]%]"; "?") | gsub("##\\["; "## [")] | join(", ")' 2>/dev/null)"
                 exit 1
               fi
               ACTIVE=$(active_whitelist)
@@ -2380,18 +2541,23 @@ runs:
                 exit 1
               fi
             else
-              echo "$SET_OUTPUT"
+              printf '%s\n' "$SET_OUTPUT" | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
               echo "::error::Whitelist '$REQUESTED_WHITELIST' was not applied (for instance an unknown name: the named lists are edamame, builder, github, github_macos, github_ubuntu, github_windows)."
               exit 1
             fi
           else
-            echo "$SET_OUTPUT"
+            printf '%s\n' "$SET_OUTPUT" | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
           fi
           record named "$REQUESTED_WHITELIST"
           echo "Whitelist: $REQUESTED_WHITELIST (enforced by the daemon)"
           exit 0
         fi
         record none ""
+        # check_whitelist with no whitelist loaded by this call (edamame_posture
+        # 2.3.5 starts without a name): nothing for the checks to read.
+        if [[ "$CHECK_WHITELIST" == "true" ]]; then
+          echo "::warning::check_whitelist is set, but this run loads no whitelist (it names none, auto_whitelist is off, and it loads no custom whitelist file; a create run only writes one): the end-of-job whitelist gate checks nothing, and the daemon's live whitelist check has no whitelist of this job to check."
+        fi
         if [[ -n "$ACTIVE_AT_SETUP" ]]; then
           echo "::warning::The daemon enforces whitelist '$ACTIVE_AT_SETUP', which this job did not ask for (an earlier job on this persistent runner set it). This job's teardown checks a whitelist only if the job sets one."
         else
@@ -2410,6 +2576,7 @@ runs:
     # whatever the gate found.
     - name: Dump attack pattern findings if requested
       id: attack_pattern_gate
+      # soft: judged-elsewhere, 'Fail on attack pattern findings' fails the job on its outcome
       continue-on-error: true
       if: ${{ (inputs.dump_attack_pattern_findings || inputs.dump_vulnerability_findings) == 'true' }}
       run: |
@@ -2424,11 +2591,15 @@ runs:
         # `attack-pattern-status --fail-on-findings` (edamame_posture >= 1.3.18
         # has these names; the legacy `vulnerability-*` ones go in 3.0).
         echo "Executing: $EDAMAME_POSTURE_CMD attack-pattern-findings --active-only"
-        $EDAMAME_POSTURE_CMD attack-pattern-findings --active-only 2>&1 | tee "$FINDINGS_FILE"
+        # The files keep what the CLI printed; the job log gets it through the
+        # action's log filter (scripts/log_filter.sh).
+        $EDAMAME_POSTURE_CMD attack-pattern-findings --active-only 2>&1 | tee "$FINDINGS_FILE" | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
 
         echo "Executing: $EDAMAME_POSTURE_CMD attack-pattern-status"
-        $EDAMAME_POSTURE_CMD attack-pattern-status | tee "$STATUS_FILE"
-        if [[ "${{ inputs.exit_on_attack_pattern_findings || inputs.exit_on_vulnerability_findings }}" == "true" ]]; then
+        # The status file keeps the CLI's standard output only, as before; its
+        # error output reaches the filter through fd 3.
+        { $EDAMAME_POSTURE_CMD attack-pattern-status 2>&3 | tee "$STATUS_FILE"; } 3>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
+        if [[ "${INPUTS_EXIT_ON_ATTACK_PATTERN_FINDINGS}" == "true" ]]; then
           # edamame_posture >= 2.0.3 scopes the gate itself (--since this job's
           # setup); older binaries do not know the flag and are scoped below.
           SINCE_ARGS=()
@@ -2438,7 +2609,8 @@ runs:
           fi
           echo "Executing: $EDAMAME_POSTURE_CMD attack-pattern-status --fail-on-findings ${SINCE_ARGS[*]:-}"
           gate_rc=0
-          $EDAMAME_POSTURE_CMD attack-pattern-status --fail-on-findings ${SINCE_ARGS[@]+"${SINCE_ARGS[@]}"} || gate_rc=$?
+          # pipefail: the status is the CLI's; the filter exits 0.
+          $EDAMAME_POSTURE_CMD attack-pattern-status --fail-on-findings ${SINCE_ARGS[@]+"${SINCE_ARGS[@]}"} 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" || gate_rc=$?
           if [[ "$gate_rc" -ne 1 ]]; then
             # 0: no active HIGH/CRITICAL finding. 2 and up: the detector is off
             # or stalled, its adjudication stays withheld, or the daemon did not
@@ -2535,6 +2707,9 @@ runs:
           echo "All $ALERTABLE active HIGH/CRITICAL finding(s) predate this job's setup ($SETUP_TIME): reported as warnings, not failing this job. The finding history is unchanged."
         fi
       shell: bash
+      env:
+        # The preferred input, else its legacy (vulnerability_*) name.
+        INPUTS_EXIT_ON_ATTACK_PATTERN_FINDINGS: ${{ inputs.exit_on_attack_pattern_findings || inputs.exit_on_vulnerability_findings }}
 
     - name: Dump attack pattern debug trace if requested
       id: dump_attack_pattern_trace
@@ -2621,7 +2796,7 @@ runs:
 
     - name: Upload attack pattern debug trace artifact
       if: ${{ inputs.dump_attack_pattern_trace == 'true' && always() }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: edamame-fp-capture-${{ github.run_id }}-${{ github.job }}-${{ strategy.job-index || '0' }}
         path: ${{ steps.dump_attack_pattern_trace.outputs.fp_capture_dir }}
@@ -2652,9 +2827,37 @@ runs:
         AW_THRESHOLD: ${{ inputs.auto_whitelist_stability_threshold }}
         AW_CONSECUTIVE: ${{ inputs.auto_whitelist_stability_consecutive_runs }}
         AW_MAX_ITERATIONS: ${{ inputs.auto_whitelist_max_iterations }}
+        AW_UNSETTLED: ${{ inputs.auto_whitelist_unsettled }}
         AW_DISCONNECTED: ${{ inputs.disconnected_mode }}
         AW_WAIT_FOR_API: ${{ inputs.wait_for_api }}
-      run: bash "$GITHUB_ACTION_PATH/scripts/auto_whitelist.sh" setup
+        SET_CUSTOM_WHITELISTS: ${{ inputs.set_custom_whitelists }}
+        CUSTOM_WHITELISTS_PATH: ${{ inputs.custom_whitelists_path }}
+        CREATE_CUSTOM_WHITELISTS: ${{ inputs.create_custom_whitelists }}
+        REQUESTED_WHITELIST: ${{ inputs.whitelist }}
+        CANCEL_ON_VIOLATION: ${{ inputs.cancel_on_violation }}
+      run: |
+        set -euo pipefail
+        bash "$GITHUB_ACTION_PATH/scripts/auto_whitelist.sh" setup
+        # A call in which the step "Apply this job's whitelist" did not record
+        # this call's whitelist, and that loads the auto-whitelist in place of
+        # a named whitelist: say so, naming the custom whitelist file when
+        # this call loads one after the auto-whitelist. A later call of the
+        # action in the job names the whitelist an earlier call applied (the
+        # request file); with no request file yet (the job's first call ran
+        # without that step: no setup inputs, or a call that reads the attack
+        # pattern findings), this call's own `whitelist` is the named one.
+        # Then record the auto-whitelist as this job's whitelist, as that step
+        # does.
+        loads=auto
+        if [[ "$SET_CUSTOM_WHITELISTS" == "true" && -n "$CUSTOM_WHITELISTS_PATH" && "$CREATE_CUSTOM_WHITELISTS" != "true" ]]; then
+          loads=auto+custom
+        fi
+        REQUEST_FILE="${RUNNER_TEMP}/edamame-whitelist-request.json"
+        own=""
+        if [[ ! -e "$REQUEST_FILE" ]]; then own="$REQUESTED_WHITELIST"; fi
+        bash "$GITHUB_ACTION_PATH/scripts/whitelist_replaced.sh" "$loads" "$CUSTOM_WHITELISTS_PATH" "$own" "$CANCEL_ON_VIOLATION"
+        ACTIVE_AT_SETUP=$(jq -r '.active_at_setup // ""' "$REQUEST_FILE" 2>/dev/null | tr -d '\r' || true)
+        jq -n --arg active "$ACTIVE_AT_SETUP" '{kind: "auto", name: "custom_whitelist", active_at_setup: $active}' > "$REQUEST_FILE"
 
     - name: Apply custom whitelists if provided
       if: >
@@ -2665,6 +2868,7 @@ runs:
       shell: bash
       env:
         CUSTOM_WHITELISTS_PATH: ${{ inputs.custom_whitelists_path }}
+        REQUESTED_WHITELIST: ${{ inputs.whitelist }}
       run: |
         set -euo pipefail
         cd
@@ -2681,15 +2885,23 @@ runs:
         echo "Applying custom whitelists from: $CUSTOM_WHITELISTS_PATH ($ENDPOINT_COUNT endpoints)"
         # The CLI refuses a whitelist the daemon does not load (malformed JSON,
         # an unknown field, no custom_whitelist) and exits non-zero.
-        $EDAMAME_POSTURE_CMD set-custom-whitelists-from-file "$CUSTOM_WHITELISTS_PATH"
-        ACTIVE=$($EDAMAME_POSTURE_CMD get-whitelist-name 2>/dev/null | tr -d '\r' | tail -1 || true)
+        $EDAMAME_POSTURE_CMD set-custom-whitelists-from-file "$CUSTOM_WHITELISTS_PATH" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
+        ACTIVE=$($EDAMAME_POSTURE_CMD get-whitelist-name 2>/dev/null | tr -d '\r' | tail -1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" || true)
         if [[ "$ACTIVE" != "custom_whitelist" ]]; then
           echo "::error::After loading $CUSTOM_WHITELISTS_PATH the daemon enforces '${ACTIVE:-no whitelist}', not custom_whitelist."
           exit 1
         fi
         echo "Custom whitelists applied."
-        # This job's whitelist from now on, whichever invocation loaded it.
+        # A later call of the action in the job that loads this whitelist in
+        # place of a named whitelist an earlier call applied: say so. With no
+        # request file yet (the job's first call ran without the step "Apply
+        # this job's whitelist"), this call's own `whitelist` is the named
+        # one.
         REQUEST_FILE="${RUNNER_TEMP}/edamame-whitelist-request.json"
+        own=""
+        if [[ ! -e "$REQUEST_FILE" ]]; then own="$REQUESTED_WHITELIST"; fi
+        bash "$GITHUB_ACTION_PATH/scripts/whitelist_replaced.sh" custom "$CUSTOM_WHITELISTS_PATH" "$own"
+        # This job's whitelist from now on, whichever invocation loaded it.
         ACTIVE_AT_SETUP=$(jq -r '.active_at_setup // ""' "$REQUEST_FILE" 2>/dev/null | tr -d '\r' || true)
         jq -n --arg active "$ACTIVE_AT_SETUP" '{kind: "custom", name: "custom_whitelist", active_at_setup: $active}' > "$REQUEST_FILE"
 
@@ -2718,21 +2930,31 @@ runs:
           if echo "$AUG" | jq -e '.success == true and (.whitelist | type == "object")' >/dev/null 2>&1; then
             echo "$AUG" | jq '.whitelist' > "$CUSTOM_WHITELISTS_PATH"
             echo "Added $(echo "$AUG" | jq '.added | length' | tr -d '\r') endpoint(s):"
-            echo "$AUG" | jq -r '.added[] | "  \(.protocol // "?") \(.domain // (.domains // [] | join(","))) \(.ip // ((.ips // []) | join(","))) ports=\(.port // ((.ports // []) | tostring))\(if .unresolved_only then " AS\(.as_number) (unnamed traffic only)" else "" end)"'
+            # The lines reach the job log through the action's log filter
+            # (scripts/log_filter.sh).
+            echo "$AUG" | jq -r '.added[] | "  \(.protocol // "?") \(.domain // (.domains // [] | join(","))) \(.ip // ((.ips // []) | join(","))) ports=\(.port // ((.ports // []) | tostring))\(if .unresolved_only then " AS\(.as_number) (unnamed traffic only)" else "" end)"' | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
             echo "Augmented whitelist saved to: $CUSTOM_WHITELISTS_PATH"
             exit 0
           fi
           if grep -qiE "unrecognized subcommand|unexpected argument" "${RUNNER_TEMP}/edamame_augment.err" 2>/dev/null; then
             echo "::warning::This edamame_posture predates augment-custom-whitelists-from-file (2.0.3): augmenting the daemon's live whitelist instead."
           else
-            cat "${RUNNER_TEMP}/edamame_augment.err" >&2 || true
-            echo "::error::Augmenting $CUSTOM_WHITELISTS_PATH failed (exit $AUG_RC): $(echo "$AUG" | jq -r '.error // empty' 2>/dev/null)"
+            bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" < "${RUNNER_TEMP}/edamame_augment.err" >&2 || true
+            # The daemon's error text, in an annotation: on one line, without
+            # a % (the runner decodes %0A in a message) or a "##[".
+            echo "::error::Augmenting $CUSTOM_WHITELISTS_PATH failed (exit $AUG_RC): $(echo "$AUG" | jq -r '.error // empty | tostring | gsub("[[:cntrl:]%]"; "?") | gsub("##\\["; "## [")' 2>/dev/null)"
             exit 1
           fi
         fi
 
         echo "Generating augmented whitelist from the daemon's live whitelist and its current exceptions..."
-        AUG_JSON=$($EDAMAME_POSTURE_CMD augment-custom-whitelists)
+        AUG_RC=0
+        AUG_JSON=$($EDAMAME_POSTURE_CMD augment-custom-whitelists 2>"${RUNNER_TEMP}/edamame_augment.err") || AUG_RC=$?
+        bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" < "${RUNNER_TEMP}/edamame_augment.err" >&2
+        if [[ $AUG_RC -ne 0 ]]; then
+          echo "::error::augment-custom-whitelists failed (exit $AUG_RC)"
+          exit "$AUG_RC"
+        fi
         if [[ -z "$AUG_JSON" ]]; then
           echo "::error::augment-custom-whitelists returned empty output"
           exit 1
@@ -2749,7 +2971,7 @@ runs:
 
     - name: Checkout the repo through the git CLI if requested
       run: |
-        if [[ "${{ inputs.checkout }}" == "true" ]]; then
+        if [[ "${INPUTS_CHECKOUT}" == "true" ]]; then
           timeout=true
 
           # Initialize the repo if it doesn't exist
@@ -2765,7 +2987,117 @@ runs:
             server_scheme="https"
             server_host_path="$server_url"
           fi
-          remote_url="${server_scheme}://x-access-token:${ACTION_TOKEN:-}@${server_host_path}/${{ github.repository }}.git"
+          # git gets the token from a credential helper that reads it from this
+          # step's environment. The helper answers for the repositories of this
+          # repository's owner on this server only (a key with the owner's
+          # path, which git matches as a path prefix since 2.27), after an
+          # empty helper for the same URLs that drops the system's and the
+          # account's own helpers for them: none is asked or told the token.
+          # Any other URL (a submodule of another owner on this server, or on
+          # another host) gets the account's helpers as it would without the
+          # action.
+          owner_url="${server_scheme}://${server_host_path}/${GITHUB_REPOSITORY%%/*}/"
+          server_key="credential.${server_scheme}://${server_host_path}.helper"
+          cred_scope="$owner_url"
+          cred_key="credential.${server_scheme}://${server_host_path}/${GITHUB_REPOSITORY%%/*}/.helper"
+          # A git before 2.27 matches a key with a path against no URL: the
+          # probe (no network; the empty credential.helper drops every helper
+          # read from the files, so none of the account's is asked) tells, and
+          # the reset and the helper are then the server's: they answer for
+          # every repository on it, of any owner. GIT_ASKPASS empty: git asks
+          # no askpass program when no helper answers.
+          probe=$(printf 'url=%sx.git\n\n' "$owner_url" | GIT_TERMINAL_PROMPT=0 GIT_ASKPASS='' git -c credential.helper= \
+            -c "${cred_key}=!f() { echo username=p; echo password=owner-scope; }; f" credential fill 2>/dev/null) || probe=
+          # git-lfs asks for a credential with the protocol and the host only,
+          # unless credential.<url>.useHttpPath is true for the repository's
+          # URL: such a request matches no key with a path, so the owner's
+          # helper would not answer git-lfs (a pull, a pre-push upload, the
+          # smudge of the checkout and of the owner's submodules). It is set
+          # for the owner's URLs with the helper, and kept with it; git then
+          # also hands the path to the helpers, which the action's ignores.
+          # The server's key answers without it.
+          path_key="credential.${owner_url}.useHttpPath"
+          path_cfg=(-c "${path_key}=true")
+          case $probe in
+            *password=owner-scope*) ;;
+            *)
+              echo "This git does not scope a credential helper to a path: the action's helper answers for every repository on ${server_scheme}://${server_host_path}."
+              cred_scope="${server_scheme}://${server_host_path}"
+              cred_key=$server_key
+              path_key=
+              path_cfg=() ;;
+          esac
+          probe=
+          # shellcheck disable=SC2016  # the helper's shell expands $1 and $ACTION_TOKEN
+          helper='!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$ACTION_TOKEN"; }; f'
+          remote_url="${server_scheme}://${server_host_path}/${GITHUB_REPOSITORY}.git"
+          # The remote URL rewritten to itself: of the insteadOf rewrites that
+          # match a URL git applies the longest, so a rewrite of the server in
+          # the account's own config is not applied to this repository, which is
+          # fetched and pushed with the helper above. The same for
+          # pushInsteadOf, a table of its own that git applies to a push.
+          self_rewrite="url.${remote_url}.insteadOf"
+          self_push_rewrite="url.${remote_url}.pushInsteadOf"
+          # The owner's URL too, for the submodules (git hands the -c values
+          # to the git commands it starts), but only where the account's own
+          # configuration rewrites it to an http(s) URL with a user part: a
+          # submodule of this owner on this server is then fetched through the
+          # helper above, not through that rewrite. Any other rewrite of the
+          # account's (to ssh, a deploy key; to an http(s) URL without a user
+          # part) applies to the submodules as it would without the action.
+          # The rewritten URL is read without network (ls-remote --get-url)
+          # into a variable. A rewrite of the account's at least as long as the
+          # owner's URL (the owner's URL itself, a submodule's own) still
+          # applies, git reading its files before the -c values, and so does
+          # any rewrite of a submodule of another owner or server.
+          owner_rw=()
+          acct_url=$(git ls-remote --get-url "${owner_url}x" 2>/dev/null) || acct_url=
+          acct_auth=${acct_url#*://}
+          acct_auth=${acct_auth%%/*}
+          case $acct_url in
+            http://* | https://*)
+              case $acct_auth in
+                *@*) owner_rw=(-c "url.${owner_url}.insteadOf=${owner_url}" -c "url.${owner_url}.pushInsteadOf=${owner_url}") ;;
+              esac ;;
+          esac
+          acct_url=
+          acct_auth=
+          git_auth() {
+            git -c "${cred_key}=" -c "${cred_key}=${helper}" ${path_cfg[@]+"${path_cfg[@]}"} \
+              -c "${self_rewrite}=${remote_url}" -c "${self_push_rewrite}=${remote_url}" \
+              ${owner_rw[@]+"${owner_rw[@]}"} "$@"
+          }
+          # Only the action's own value of a self-rewrite is replaced or
+          # removed below: git config's value pattern, a regular expression
+          # (git before 2.30 has no --fixed-value), so an operator's own
+          # rewrite onto this repository's URL stays.
+          self_value="^$(printf '%s' "$remote_url" | sed 's/[][\.*^$+?(){}|]/\\&/g')\$"
+          # What an earlier run of this action kept in .git/config
+          # (persist_credentials: true) on a runner that keeps its workspace:
+          # its helper reads a token file the runner deleted with that job.
+          # It is looked for under the owner's key and under the server's (a
+          # run with a git before 2.27, the workspace kept across an update
+          # of git). Only the action's own entries go: its helper, the empty
+          # entries under the key that holds it and, under the owner's key,
+          # useHttpPath true (git config cannot tell the action's empty entry
+          # or useHttpPath from the operator's under that key). The
+          # operator's own helpers stay, and so does everything under a key
+          # that holds no helper of the action's.
+          own_helper_value='^$|edamame-checkout-token'
+          kept_before=
+          for k in "$cred_key" "$server_key"; do
+            if git config --local --get-all "$k" 2>/dev/null | grep -q 'edamame-checkout-token'; then
+              git config --local --unset-all "$k" "$own_helper_value" || true
+              if [ "$k" = "$cred_key" ] && [ -n "$path_key" ]; then
+                git config --local --unset-all "$path_key" '^true$' || true
+              fi
+              kept_before=yes
+            fi
+          done
+          if [ -n "$kept_before" ]; then
+            git config --local --unset-all "$self_rewrite" "$self_value" || true
+            git config --local --unset-all "$self_push_rewrite" "$self_value" || true
+          fi
           if git remote | grep -q '^origin$'; then
             git remote set-url origin "$remote_url" || true
           else
@@ -2773,11 +3105,12 @@ runs:
           fi
           for i in {1..10}; do
             echo "Attempt $i: Checking out the repo through the git CLI..."
-            if git fetch --depth=1 origin ${{ github.ref }}; then
-              branch_name=$(echo "${{ github.ref }}" | sed -e "s/^refs\/heads\///")
-              if git checkout -B "$branch_name" FETCH_HEAD; then
-                if [[ "${{ inputs.checkout_submodules }}" == "true" ]]; then
-                  git submodule update --init --recursive
+            if git_auth fetch --depth=1 origin ${GITHUB_REF}; then
+              branch_name=$(echo "${GITHUB_REF}" | sed -e "s/^refs\/heads\///")
+              # Through the helper too: git-lfs's smudge asks for a credential.
+              if git_auth checkout -B "$branch_name" FETCH_HEAD; then
+                if [[ "${INPUTS_CHECKOUT_SUBMODULES}" == "true" ]]; then
+                  git_auth submodule update --init --recursive
                 fi
                 timeout=false
                 break
@@ -2796,8 +3129,8 @@ runs:
             echo "Timeout occurred while waiting for access to the repo through the git CLI."
             echo "Total time before timeout: ${elapsed_minutes} minutes and ${elapsed_seconds} seconds."
             # Dump the logs
-            cd
-            find . \( -name "edamame_*.2*-*-*" -o -name "*_panic_*.txt" \) -exec echo "--- {} ---" \; -exec cat {} \; || echo "No logs found"
+            # Through the sanitizer, then the log filter.
+            bash "$GITHUB_ACTION_PATH/scripts/print_logs.sh" --maxdepth 2 "${HOME:-.}" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
             exit 1
           else
             echo "Checkout of the repo through the git CLI succeeded."
@@ -2806,40 +3139,120 @@ runs:
             # Verify the checked out commit and branch
             echo "Checked out branch: $(git rev-parse --abbrev-ref HEAD)"
             echo "Checked out commit: $(git rev-parse HEAD)"
-            if [ "$(git rev-parse HEAD)" != "${{ github.sha }}" ]; then
+            if [ "$(git rev-parse HEAD)" != "${GITHUB_SHA}" ]; then
               echo "Warning: The checked out commit does not match the expected SHA."
-              echo "Expected: ${{ github.sha }}"
+              echo "Expected: ${GITHUB_SHA}"
               echo "Actual: $(git rev-parse HEAD)"
             fi
 
-            # The fetch needed the token in the origin URL. Unless a later step
-            # of the job uses that remote (git push / fetch), take it out of
-            # .git/config again: a credential left on disk next to the job's
-            # network traffic is what the attack pattern detector looks for.
-            if [[ "${{ inputs.persist_credentials }}" == "false" ]]; then
-              git remote set-url origin "${server_scheme}://${server_host_path}/${{ github.repository }}.git"
-              echo "Removed the token from the origin remote URL (persist_credentials: false)."
+            # Later git commands of the job (push, fetch) authenticate through
+            # the same helper, kept in .git/config, reading the token from a
+            # file only this account can read under $RUNNER_TEMP (removed with
+            # the job's temporary files). With persist_credentials: false
+            # nothing is kept.
+            if [[ "${INPUTS_PERSIST_CREDENTIALS}" != "false" && -n "${ACTION_TOKEN:-}" ]]; then
+              # Forward slashes: the path goes into a command git runs (Windows too).
+              # shellcheck disable=SC1003  # tr reads '\\' as one backslash
+              token_file=$(printf '%s' "${RUNNER_TEMP}/edamame-checkout-token" | tr '\\' '/')
+              # Once the runner deleted the file (the job is over) the helper
+              # answers nothing: the entries stay inert until the next run of this
+              # action in this workspace removes them (above). The empty reset,
+              # the action's helper and useHttpPath go in a section at the end
+              # of the file, after every helper of the operator's for these
+              # URLs (kept, inert while the reset follows them, in force again
+              # once a run with persist_credentials: false removes it). A
+              # section of the key left without entries is removed first,
+              # comments included: git keeps one that holds a comment, and the
+              # entries would go back where it stood, before a helper the
+              # operator added since. An operator's own entries under this
+              # very key (a username, say) keep the section where it is, and
+              # the action's entries go at its end.
+              git config --local --unset-all "$cred_key" "$own_helper_value" || true
+              if [ -n "$path_key" ]; then
+                git config --local --unset-all "$path_key" '^true$' || true
+              fi
+              scope_re=$(printf '%s' "$cred_scope" | sed 's/[][\.*^$+?(){}|]/\\&/g')
+              if ! git config --local --get-regexp "^credential\.${scope_re}\.[^.]*\$" > /dev/null 2>&1; then
+                git config --local --remove-section "credential.${cred_scope}" > /dev/null 2>&1 || true
+              fi
+              git config --local --add "$cred_key" ''
+              git config --local --add "$cred_key" \
+                "!f() { test \"\$1\" = get || exit 0; test -r '$token_file' || exit 0; IFS= read -r p < '$token_file'; echo username=x-access-token; echo \"password=\$p\"; }; f"
+              if [ -n "$path_key" ]; then
+                git config --local --add "$path_key" true
+              fi
+              # A credential helper entry that git reads after the action's,
+              # under any key, is asked after the action's helper, and git
+              # hands every helper the credential it used ("store"): it would
+              # be told the token. Nothing is kept then, as with
+              # persist_credentials: false. Such an entry: a section of the
+              # operator's after the action's (which stayed where an operator's
+              # entry under its key held it), a worktree's own file
+              # (extensions.worktreeConfig), an included file, or the job's
+              # GIT_CONFIG_* entries. An include after the action's counts
+              # too, whatever its condition: a later branch switch or move
+              # can make an inactive one true. Every scope is listed, in the
+              # order git reads them (system, global, the repository's file,
+              # the worktree's, the command's): the system's and the account's
+              # come before the action's and count for nothing. Then every
+              # worktree's own file is listed on its own: the action's entries
+              # are in the repository's shared .git/config, which each linked
+              # worktree (git worktree add) reads before its own
+              # worktrees/<name>/config.worktree, and the main worktree's is
+              # .git/config.worktree; git ignores these files while
+              # extensions.worktreeConfig is off, and a later git
+              # sparse-checkout turns that on (the final true: a missing file
+              # or a pattern that matched none fails no pipeline under
+              # pipefail). This step's environment holds no copy of the
+              # action's entries (git_auth's -c values live in the git
+              # processes it starts). The check reads the configuration as it
+              # stands when this step ends: a helper, an include or a -c /
+              # GIT_CONFIG_* entry that a later step adds is beyond it.
+              helper_re='^(credential\.(.*\.)?helper|include(if\..*)?\.path)$'
+              if { git config --includes --get-regexp "$helper_re" 2>/dev/null
+                   common=$(git rev-parse --git-common-dir) && wt_own=$(git rev-parse --git-path config.worktree) \
+                     && for wt_file in "$wt_own" "$common"/config.worktree "$common"/worktrees/*/config.worktree; do
+                          [ -f "$wt_file" ] && git config --file "$wt_file" --includes --get-regexp "$helper_re" 2>/dev/null
+                        done
+                   true; } \
+                  | awk 'seen { n++ } /edamame-checkout-token/ { seen = 1 } END { exit !n }'; then
+                git config --local --unset-all "$cred_key" "$own_helper_value" || true
+                if [ -n "$path_key" ]; then
+                  git config --local --unset-all "$path_key" '^true$' || true
+                fi
+                echo "::warning::No credential kept in .git/config (persist_credentials: true): git reads a credential helper after the action's for ${cred_scope}, or an include that may hold one (in .git/config, a worktree's file or the job's GIT_CONFIG_* entries), and would hand it the token."
+              else
+                (umask 077 && printf '%s' "$ACTION_TOKEN" > "$token_file")
+                git config --local --replace-all "$self_rewrite" "$remote_url" "$self_value"
+                git config --local --replace-all "$self_push_rewrite" "$remote_url" "$self_value"
+                echo "Kept a credential helper for ${cred_scope} in .git/config (persist_credentials: true)."
+              fi
+            else
+              echo "No credential kept in .git/config (persist_credentials: false)."
             fi
           fi
         fi
       shell: bash
       env:
         ACTION_TOKEN: ${{ inputs.token }}
+        INPUTS_CHECKOUT: ${{ inputs.checkout }}
+        INPUTS_CHECKOUT_SUBMODULES: ${{ inputs.checkout_submodules }}
+        INPUTS_PERSIST_CREDENTIALS: ${{ inputs.persist_credentials }}
 
     - name: Create custom whitelists from network sessions if requested
       run: |
-        if [[ "${{ inputs.create_custom_whitelists }}" == "true" ]]; then
+        if [[ "${INPUTS_CREATE_CUSTOM_WHITELISTS}" == "true" ]]; then
           cd
           echo "Creating custom whitelists from active network sessions..."
           
           # Build the command with optional --include-process flag
           CREATE_CMD="$EDAMAME_POSTURE_CMD create-custom-whitelists"
-          if [[ "${{ inputs.include_process_in_whitelist }}" == "true" ]]; then
+          if [[ "${INPUTS_INCLUDE_PROCESS_IN_WHITELIST}" == "true" ]]; then
             CREATE_CMD="$CREATE_CMD --include-process"
             echo "Including process names in whitelist for stricter matching"
           fi
           
-          if [[ -n "${{ inputs.custom_whitelists_path }}" ]]; then
+          if [[ -n "${INPUTS_CUSTOM_WHITELISTS_PATH}" ]]; then
             # Create-custom-whitelists relies on a cache that is populated by get-sessions.
             # In CI, sessions/exceptions can lag behind traffic generation, so we flush and retry.
             $EDAMAME_POSTURE_CMD get-sessions > /dev/null 2>&1 || true
@@ -2849,10 +3262,12 @@ runs:
             ENDPOINT_COUNT=0
             while [[ "$attempt" -le "$max_attempts" ]]; do
               echo "Creating custom whitelists (attempt $attempt/$max_attempts)..."
-              $CREATE_CMD > "${{ inputs.custom_whitelists_path }}"
+              # The file gets the CLI's standard output; its error output
+              # reaches the filter through fd 3.
+              { $CREATE_CMD 2>&3 > "${INPUTS_CUSTOM_WHITELISTS_PATH}"; } 3>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
 
               if command -v jq &> /dev/null; then
-                ENDPOINT_COUNT=$(jq '[.whitelists[]? | select(.name == "custom_whitelist") | .endpoints? // [] | length] | add // 0' "${{ inputs.custom_whitelists_path }}" 2>/dev/null || echo "0")
+                ENDPOINT_COUNT=$(jq '[.whitelists[]? | select(.name == "custom_whitelist") | .endpoints? // [] | length] | add // 0' "${INPUTS_CUSTOM_WHITELISTS_PATH}" 2>/dev/null || echo "0")
                 echo "Created whitelist contains $ENDPOINT_COUNT endpoints"
                 if [[ "$ENDPOINT_COUNT" -gt 0 ]]; then
                   break
@@ -2879,22 +3294,30 @@ runs:
               echo "The whitelist file was created but will not be loaded automatically if empty"
             fi
 
-            echo "Custom whitelists saved to: ${{ inputs.custom_whitelists_path }}"
+            echo "Custom whitelists saved to: ${INPUTS_CUSTOM_WHITELISTS_PATH}"
           else
-            # Just display the whitelist JSON
-            $CREATE_CMD
+            # Just display the whitelist JSON, through the action's log filter
+            # (scripts/log_filter.sh).
+            $CREATE_CMD 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
           fi
         fi
       shell: bash
+      env:
+        INPUTS_CREATE_CUSTOM_WHITELISTS: ${{ inputs.create_custom_whitelists }}
+        INPUTS_INCLUDE_PROCESS_IN_WHITELIST: ${{ inputs.include_process_in_whitelist }}
+        INPUTS_CUSTOM_WHITELISTS_PATH: ${{ inputs.custom_whitelists_path }}
 
     # Auto-whitelist teardown. The run's mode was decided at setup, from the
-    # state the whitelist was saved with:
+    # state the whitelist was saved with and auto_whitelist_unsettled (which
+    # the setup recorded):
     # - enforcing: this job's egress traffic (sessions active since its setup)
     #   is checked against the whitelist file the job downloaded; anything
     #   new is a violation and is NOT learned, unless promote_exceptions is
     #   true, which adds it without review and says so;
     # - learning: the traffic is learned, and a run that saw nothing new
-    #   counts toward stability.
+    #   counts toward stability. A whitelist past auto_whitelist_max_iterations
+    #   runs that keeps learning (auto_whitelist_unsettled: learn) warns, in
+    #   the log and the job summary, with what the last runs added.
     # The check covers the job up to the check itself: a daemon from
     # edamame_posture 2.3.5 refreshes its session list for the call and says
     # so in its answer (one call); against an older daemon the call is
@@ -2908,11 +3331,16 @@ runs:
     # end (after the artifact is saved) on a violation or when the check
     # could not run (capture not running, daemon refusal). A refused check
     # is not repeated.
+    # Before the upload, the step reads this run's artifacts (the token's
+    # actions: read, which the setup needs too) and warns when another job of
+    # the run already uploaded the same pool's artifact: the upload replaces
+    # it. That check only reads; an error is a warning, never a failure.
     - name: Check and learn the auto-whitelist
       id: auto_whitelist_teardown
       if: ${{ inputs.dump_sessions_log == 'true' }}
       shell: bash
       env:
+        GH_TOKEN: ${{ inputs.token }}
         AW_PROMOTE: ${{ inputs.promote_exceptions }}
       run: bash "$GITHUB_ACTION_PATH/scripts/auto_whitelist.sh" teardown
 
@@ -2951,7 +3379,7 @@ runs:
           fi
           case "$REQUEST_KIND" in
             none)
-              ACTIVE=$($EDAMAME_POSTURE_CMD get-whitelist-name 2>/dev/null | tr -d '\r' | tail -1 || true)
+              ACTIVE=$($EDAMAME_POSTURE_CMD get-whitelist-name 2>/dev/null | tr -d '\r' | tail -1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" || true)
               ACTIVE_AT_SETUP=$(jq -r '.active_at_setup // ""' "$REQUEST_FILE" | tr -d '\r')
               if [[ -n "$ACTIVE" && "$ACTIVE" != "$ACTIVE_AT_SETUP" ]]; then
                 # The job set this whitelist itself (outside the action): check it.
@@ -2963,7 +3391,7 @@ runs:
               fi
               ;;
             named | custom)
-              ACTIVE=$($EDAMAME_POSTURE_CMD get-whitelist-name 2>/dev/null | tr -d '\r' | tail -1 || true)
+              ACTIVE=$($EDAMAME_POSTURE_CMD get-whitelist-name 2>/dev/null | tr -d '\r' | tail -1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" || true)
               if [[ "$ACTIVE" != "$REQUEST_NAME" ]]; then
                 echo "::error::The daemon now enforces '${ACTIVE:-no whitelist}', not this job's '$REQUEST_NAME' (it changed during the job: another job on a shared daemon, or a build step). This job's traffic cannot be certified against its whitelist."
                 exit 1
@@ -2986,21 +3414,40 @@ runs:
           ARGS+=(--fail-on-anomalous)
         fi
 
+        # On a runner that outlives jobs the daemon keeps the sessions of
+        # earlier jobs: scope the gates to this job, as the attack pattern
+        # gate is (edamame_posture >= 2.3.5: a session fails a gate only when
+        # it was last active at or after this job's setup; older ones are printed
+        # as warnings). Older binaries do not know --since and check every
+        # session the daemon holds.
+        if [[ ${#ARGS[@]} -gt 1 && -n "${EDAMAME_POSTURE_SETUP_TIME:-}" ]]; then
+          SESSIONS_HELP=$($EDAMAME_POSTURE_CMD get-sessions --help 2>/dev/null || true)
+          if [[ "$SESSIONS_HELP" == *"--since"* ]]; then
+            ARGS+=(--since "$EDAMAME_POSTURE_SETUP_TIME")
+          fi
+        fi
+
         echo "Executing: $EDAMAME_POSTURE_CMD ${ARGS[*]}"
-        $EDAMAME_POSTURE_CMD "${ARGS[@]}"
+        # Through the action's log filter (scripts/log_filter.sh). pipefail:
+        # the step's status is the CLI's (the gates' exit codes); the filter
+        # exits 0.
+        $EDAMAME_POSTURE_CMD "${ARGS[@]}" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
 
     - name: Check file integrity monitoring events
       if: ${{ inputs.check_file_tampering == 'true' }}
       run: |
         echo "Checking file integrity monitoring events..."
         FIM_ARGS=(get-file-events)
-        if [[ "${{ inputs.exit_on_file_tampering }}" == "true" ]]; then
+        if [[ "${INPUTS_EXIT_ON_FILE_TAMPERING}" == "true" ]]; then
           FIM_ARGS+=(--fail-on-suspicious)
         fi
-        $EDAMAME_POSTURE_CMD "${FIM_ARGS[@]}"
+        # Through the action's log filter (scripts/log_filter.sh). The step's
+        # status is the CLI's (pipefail).
+        $EDAMAME_POSTURE_CMD "${FIM_ARGS[@]}" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
       shell: bash
       env:
         EDAMAME_POSTURE_CMD: ${{ env.EDAMAME_POSTURE_CMD }}
+        INPUTS_EXIT_ON_FILE_TAMPERING: ${{ inputs.exit_on_file_tampering }}
 
     - name: Collect EDAMAME daemon logs if requested
       if: ${{ always() && inputs.display_logs == 'true' }}
@@ -3013,7 +3460,10 @@ runs:
           Linux|macOS)
             if [[ -d /var/log/edamame ]]; then
               sudo cp -a /var/log/edamame/. "$LOG_DEST/" 2>/dev/null || true
-              sudo chmod -R a+r "$LOG_DEST" 2>/dev/null || true
+              # Root's copies (cp -a keeps the owner) handed to the runner's
+              # user, so the sanitizer below can rewrite them.
+              sudo chown -R "$(id -u):$(id -g)" "$LOG_DEST" 2>/dev/null || true
+              chmod -R u+rw "$LOG_DEST" 2>/dev/null || true
             fi
             # Fallback: catch files left in $HOME (logger fallback path)
             cd
@@ -3029,13 +3479,20 @@ runs:
             fi
             ;;
         esac
+        # Sanitized in place before the path is handed on for an upload.
+        # Files that cannot be sanitized (no Python 3.8, a file that cannot be
+        # rewritten) are removed.
+        if ! bash "$GITHUB_ACTION_PATH/scripts/print_logs.sh" --sanitize "$LOG_DEST"; then
+          echo "::warning::the daemon logs could not be sanitized; they are not kept for upload"
+          find "$LOG_DEST" -mindepth 1 -delete 2>/dev/null || sudo rm -rf "${LOG_DEST:?}"/* 2>/dev/null || true
+        fi
         echo "EDAMAME_DAEMON_LOGS_PATH=$LOG_DEST" >> "$GITHUB_ENV"
         echo "--- /var/log/edamame contents ---"
         [[ "$RUNNER_OS" != "Windows" ]] && (sudo ls -la /var/log/edamame/ 2>/dev/null || true)
-        echo "--- daemon log dump (capped at 2MB/file) ---"
-        find "$LOG_DEST" -type f \
-          -exec echo "=== {} ===" \; \
-          -exec tail -c 2000000 {} \; 2>/dev/null || true
+        echo "--- daemon log dump (capped at 2MB/file, sanitized) ---"
+        # Through the sanitizer, then the log filter. The copies are sanitized,
+        # not filtered: a file is not read as workflow commands.
+        bash "$GITHUB_ACTION_PATH/scripts/print_logs.sh" --all "$LOG_DEST" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" || true
         echo "--- end daemon log dump ---"
 
     - name: Upload auto-whitelist artifact
@@ -3045,7 +3502,7 @@ runs:
         steps.auto_whitelist_teardown.outcome == 'success' &&
         env.AUTO_WHITELIST_ENABLED == 'true' &&
         env.AUTO_WHITELIST_UPLOAD == 'true'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: ${{ env.EDAMAME_AUTO_WHITELIST_ARTIFACT }}
         # The directory the setup wrote, as the job sees it. In a container
@@ -3074,11 +3531,13 @@ runs:
 
     - name: Stop EDAMAME Posture process if requested
       run: |
-        if [[ "${{ inputs.stop }}" == "true" ]]; then
+        if [[ "${INPUTS_STOP}" == "true" ]]; then
           cd
           echo "Stopping EDAMAME Posture process..."
           set +e
-          $EDAMAME_POSTURE_CMD stop &
+          # In a file, so that stop_pid is the CLI's; printed once it ended.
+          STOP_LOG="${RUNNER_TEMP:-/tmp}/edamame_stop.log"
+          $EDAMAME_POSTURE_CMD stop > "$STOP_LOG" 2>&1 &
           stop_pid=$!
           stop_elapsed=0
           stop_timeout=30
@@ -3095,6 +3554,7 @@ runs:
           done
           wait "$stop_pid" 2>/dev/null
           stop_rc=$?
+          bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh" < "$STOP_LOG"
           set -e
           if [[ "$stop_rc" -ne 0 && "$stop_elapsed" -lt "$stop_timeout" ]]; then
             echo "Warning: stop command exited with rc=$stop_rc; continuing to verification/force-kill path."
@@ -3134,3 +3594,5 @@ runs:
           echo "EDAMAME Posture process stopped."
         fi
       shell: bash
+      env:
+        INPUTS_STOP: ${{ inputs.stop }}

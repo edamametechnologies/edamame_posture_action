@@ -37,6 +37,9 @@ REPO="acme/widgets"
 BRANCH="main"
 WORKFLOW=".github/workflows/release.yml"
 RUN_ID="9000"
+# The jq the stubs and the script use, for a scenario that wraps it: its
+# path, never a function or an alias of the calling shell.
+REAL_JQ="$(type -P jq)"
 POOL="edamame-auto-whitelist-ubuntu-latest"
 ARTIFACT="$POOL-linux-x64"
 
@@ -50,7 +53,11 @@ echo "gh $*" >> "$d/calls.log"
 case "$1" in
   api)
     shift
-    [[ "${1:-}" == "--paginate" ]] && shift
+    paginate=false
+    if [[ "${1:-}" == "--paginate" ]]; then
+      paginate=true
+      shift
+    fi
     url="$1"
     case "$url" in
       *"/actions/artifacts?"*)
@@ -66,6 +73,25 @@ case "$1" in
         if [[ -f "$d/fail_list" ]]; then cat "$d/fail_list" >&2; exit 1; fi
         cat "$d/artifacts.json"
         exit 0
+        ;;
+      *"/actions/runs/"*"/artifacts?"*)
+        # The artifacts of one run (the teardown's check for another job of
+        # the run that uploaded the same pool): run_artifacts.json, or none.
+        if [[ -f "$d/fail_run_artifacts" ]]; then cat "$d/fail_run_artifacts" >&2; exit 1; fi
+        if [[ -f "$d/run_artifacts.json" ]]; then cat "$d/run_artifacts.json"; else echo '{"total_count":0,"artifacts":[]}'; fi
+        # A second page, as `gh api --paginate` prints it (one JSON document
+        # per page, one after the other): only when the call asks for every
+        # page.
+        if [[ "$paginate" == "true" && -f "$d/run_artifacts_page2.json" ]]; then cat "$d/run_artifacts_page2.json"; fi
+        exit 0
+        ;;
+      *"/actions/runs/"*"/attempts/"*)
+        # One attempt of a run: attempts/<n>.json.
+        if [[ -f "$d/fail_attempt" ]]; then cat "$d/fail_attempt" >&2; exit 1; fi
+        n="${url##*/}"
+        if [[ -f "$d/attempts/$n.json" ]]; then cat "$d/attempts/$n.json"; exit 0; fi
+        echo "gh: Not Found (HTTP 404)" >&2
+        exit 1
         ;;
       *"/actions/runs/"*)
         id="${url##*/}"
@@ -115,8 +141,15 @@ case "$1" in
   get-whitelist-name)
     cat "$d/active" 2>/dev/null || echo ""
     ;;
+  set-whitelist)
+    # The action's step "Apply this job's whitelist" (a named whitelist).
+    echo "$2" > "$d/active"
+    echo "Whitelist set to $2"
+    ;;
   evaluate-custom-whitelists-from-file)
     cp "$2" "$d/evaluated_whitelist.json"
+    # evaluate_stderr: what the call prints on its error output.
+    if [[ -f "$d/evaluate_stderr" ]]; then cat "$d/evaluate_stderr" >&2; fi
     # evaluate_<n>.json answers the n-th call when present (a session list
     # that changes between two checks), evaluate.json every other call.
     n=$(( $(cat "$d/evaluate_count" 2>/dev/null || echo 0) + 1 ))
@@ -142,9 +175,20 @@ case "$1" in
     ;;
   augment-custom-whitelists-from-file)
     echo called >> "$d/augment_called"
+    # augment_stderr: what the call prints on its error output.
+    if [[ -f "$d/augment_stderr" ]]; then cat "$d/augment_stderr" >&2; fi
     [[ -f "$d/augment_added.json" ]] || echo '[]' > "$d/augment_added.json"
-    jq -c --slurpfile added_file "$d/augment_added.json" '$added_file[0] as $added | {success: true,
-      whitelist: (.whitelists |= map(if .name == "custom_whitelist" then .endpoints += $added else . end)),
+    # augment_remove.json: the names the learned whitelist no longer holds;
+    # augment_replace.json: the endpoints it holds in place of the stored
+    # ones (both before augment_added.json is added).
+    [[ -f "$d/augment_remove.json" ]] || echo '[]' > "$d/augment_remove.json"
+    [[ -f "$d/augment_replace.json" ]] || echo 'null' > "$d/augment_replace.json"
+    jq -c --slurpfile added_file "$d/augment_added.json" --slurpfile remove_file "$d/augment_remove.json" \
+      --slurpfile replace_file "$d/augment_replace.json" \
+      '$added_file[0] as $added | $remove_file[0] as $remove | $replace_file[0] as $replace | {success: true,
+      whitelist: (.whitelists |= map(if .name == "custom_whitelist" then
+        .endpoints = ([(if $replace == null then .endpoints else $replace end)[]
+          | select(.domain as $n | ($remove | any(. == $n)) | not)] + $added) else . end)),
       added: $added, evaluated: 3, non_conforming: ($added | length)}' "$2"
     ;;
   *)
@@ -353,7 +397,10 @@ scenario_first_run_learns() {
   check "learning verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" learning
   check "gist learned on the first run" eq "$(jqf '[.whitelists[0].endpoints[].domain] | index("gist.githubusercontent.com") != null' auto_whitelist.json)" true
   check "iteration 1, stable 0, next learning" eq "$(jqf '"\(.iteration)/\(.stable_count)/\(.mode)"' auto_whitelist_state.json)" "1/0/learning"
-  check "the check is scoped to the job's setup time" file_has "$STUB_DIR/calls.log" "--since 2026-09-29T10:00:00Z"
+  check "the check is scoped to the job's setup time" file_has "$STUB_DIR/calls.log" \
+    "evaluate-custom-whitelists-from-file .*--since 2026-09-29T10:00:00Z"
+  check "so is what the run learns" file_has "$STUB_DIR/calls.log" \
+    "augment-custom-whitelists-from-file .*--since 2026-09-29T10:00:00Z"
   check "upload requested" file_has "$CASE_DIR/github_env" "AUTO_WHITELIST_UPLOAD=true"
   run_step finalize
   check "finalize passes" eq "$?" 0
@@ -423,6 +470,60 @@ scenario_promote_many_exceptions() {
   finish_case promote_many_exceptions
 }
 
+# The daemon's name_matches (how the destination names of the sessions
+# matched by name were measured) is recorded in the verdict as reported,
+# null when the answer carries none, and changes no result.
+NAME_MATCHES='{"matched": 3, "answered": 1, "reverse_confirmed": 0,
+  "refuted_no_such_name": 0, "refuted_no_records": 0, "refuted_other_addresses": 1,
+  "not_this_name": 0, "unobserved": 1, "unmeasured": 0}'
+
+scenario_name_matches_recorded_as_reported() {
+  begin name_matches_recorded_as_reported
+  one_eligible 7 3
+  run_step setup
+  jq -n --argjson name_matches "$NAME_MATCHES" \
+    '{success: true, evaluated: 3, conforming: 3, non_conforming: [], name_matches: $name_matches}' \
+    > "$STUB_DIR/evaluate.json"
+  run_step teardown
+  check "teardown succeeds" eq "$?" 0
+  check "conforming verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" conforming
+  check "name_matches recorded as reported" eq \
+    "$(jq --argjson expected "$NAME_MATCHES" '.name_matches == $expected' "$(wd)/auto_whitelist_verdict.json")" true
+  run_step finalize
+  check "finalize passes" eq "$?" 0
+  finish_case name_matches_recorded_as_reported
+}
+
+scenario_name_matches_absent_is_null() {
+  begin name_matches_absent_is_null
+  one_eligible 7 3
+  run_step setup
+  run_step teardown
+  check "teardown succeeds" eq "$?" 0
+  check "conforming verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" conforming
+  check "null without name_matches" eq "$(jqf '.name_matches' auto_whitelist_verdict.json)" null
+  check "the field is written" eq "$(jqf 'has("name_matches")' auto_whitelist_verdict.json)" true
+  finish_case name_matches_absent_is_null
+}
+
+scenario_name_matches_change_no_result() {
+  begin name_matches_change_no_result
+  one_eligible 7 3
+  run_step setup
+  gist_exception
+  jq --argjson name_matches "$NAME_MATCHES" '. + {name_matches: $name_matches}' \
+    "$STUB_DIR/evaluate.json" > "$STUB_DIR/evaluate.json.new"
+  mv "$STUB_DIR/evaluate.json.new" "$STUB_DIR/evaluate.json"
+  run_step teardown
+  check "teardown records the violation" eq "$?" 0
+  check "violation verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" violation
+  check "name_matches recorded with the violation" eq \
+    "$(jq --argjson expected "$NAME_MATCHES" '.name_matches == $expected' "$(wd)/auto_whitelist_verdict.json")" true
+  run_step finalize
+  check "finalize fails the job" eq "$?" 1
+  finish_case name_matches_change_no_result
+}
+
 scenario_stable_start_conforming() {
   begin stable_start_conforming
   one_eligible 7 3
@@ -462,17 +563,735 @@ scenario_learning_new_endpoint_resets() {
   finish_case learning_new_endpoint_resets
 }
 
+# auto_whitelist_unsettled: enforce keeps the behaviour from before the
+# input: a whitelist that has not settled after max_iterations runs is
+# enforced as it stands, and a new endpoint then fails the job and is not
+# learned. Only the setup gets the input: the teardown reads it from the
+# setup's config.
 scenario_max_iterations() {
   begin max_iterations
   one_eligible 24 0
-  run_step setup
+  run_step setup AW_UNSETTLED=enforce
+  check "setup succeeds" eq "$?" 0
+  check "the config records enforce" eq "$(jqf '.unsettled' auto_whitelist_config.json)" enforce
   check "still learning at 24/25" eq "$(jqf '.start_mode' auto_whitelist_config.json)" learning
   gist_exception
   run_step teardown
+  check "teardown succeeds" eq "$?" 0
   check "next run enforces by max_iterations" eq "$(jqf '"\(.iteration)/\(.mode)/\(.mode_reason)"' auto_whitelist_state.json)" "25/enforcing/max_iterations"
-  check "warned" file_has "$CASE_DIR/teardown.out" "without settling"
-  # The next run starts enforcing.
+  check "warned" file_has_text "$CASE_DIR/teardown.out" \
+    "::warning::auto_whitelist: 25 learning runs without settling; the next run enforces the whitelist as it stands (auto_whitelist_unsettled: enforce)."
+  check "no not-settled warning" file_lacks "$CASE_DIR/teardown.out" "has not settled"
+  check "the summary does not say it keeps learning" file_lacks "$CASE_DIR/summary.md" "has not settled"
+  run_step finalize
+  check "the learning run passes" eq "$?" 0
+
+  # The next run starts enforcing: the gist fails it and is not learned.
+  new_case max_iterations_next
+  one_eligible 25 0
+  run_step setup AW_UNSETTLED=Enforce
+  check "next: setup succeeds" eq "$?" 0
+  check "next: enforcing by max_iterations (the value's case does not matter)" \
+    eq "$(jqf '.start_mode + "/" + .start_reason' auto_whitelist_config.json)" "enforcing/max_iterations"
+  check "next: the setup warns" file_has_text "$CASE_DIR/setup.out" \
+    "::warning::auto_whitelist: the whitelist did not settle within 25 learning runs; it is enforced as it stands (auto_whitelist_unsettled: enforce; 2 endpoints). A new endpoint fails this job."
+  gist_exception
+  run_step teardown
+  check "next: violation" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" violation
+  check "next: nothing learned" no_file "$STUB_DIR/augment_called"
+  check "next: still enforcing" eq "$(jqf '"\(.iteration)/\(.stable_count)/\(.mode)/\(.mode_reason)"' auto_whitelist_state.json)" "26/0/enforcing/max_iterations"
+  run_step finalize
+  check "next: finalize fails the job" eq "$?" 1
   finish_case max_iterations
+}
+
+# seed_state FILTER: apply the jq FILTER to the state of the eligible
+# artifact one_eligible made (run 8001).
+seed_state() {
+  local file="$STUB_DIR/downloads/8001/$ARTIFACT/auto_whitelist_state.json"
+  jq "$1" "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+}
+
+# warnings_of FILE: the number of workflow warnings FILE holds.
+warnings_of() { grep -c '^::warning::' "$1"; }
+
+GIST_LABEL="TCP gist.githubusercontent.com:443"
+
+# By default (auto_whitelist_unsettled: learn) a whitelist that has not
+# settled after max_iterations runs keeps learning: a new endpoint does not
+# fail the job, and every run says, in one warning and in the job summary,
+# that it has not settled and what the last runs added.
+scenario_unsettled_keeps_learning_past_max_iterations() {
+  begin unsettled_keeps_learning_past_max_iterations
+  # The run that reaches the budget (24 runs saved, 25 allowed).
+  one_eligible 24 0
+  run_step setup
+  check "setup succeeds" eq "$?" 0
+  check "learn is the default" eq "$(jqf '.unsettled' auto_whitelist_config.json)" learn
+  check "still learning at 24/25" eq "$(jqf '.start_mode + "/" + .start_reason' auto_whitelist_config.json)" "learning/learning"
+  check "a state without recent_runs: none carried" eq "$(jqf '.recent_runs | tojson' auto_whitelist_config.json)" "[]"
+  gist_exception
+  run_step teardown
+  check "teardown succeeds" eq "$?" 0
+  check "learning verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" learning
+  check "the gist is learned" eq "$(jqf '[.whitelists[0].endpoints[].domain] | index("gist.githubusercontent.com") != null' auto_whitelist.json)" true
+  check "the next run keeps learning: not settled" eq "$(jqf '"\(.iteration)/\(.mode)/\(.mode_reason)"' auto_whitelist_state.json)" "25/learning/unsettled"
+  check "the verdict says so too" eq "$(jqf '.next_mode + "/" + .next_reason' auto_whitelist_verdict.json)" "learning/unsettled"
+  check "one warning" eq "$(warnings_of "$CASE_DIR/teardown.out")" 1
+  check "the warning: not settled after 25 runs, what this run added, how to enforce" file_has_text "$CASE_DIR/teardown.out" \
+    "::warning::auto_whitelist: the whitelist has not settled after 25 runs (auto_whitelist_max_iterations: 25). It keeps learning and is not enforced: a new endpoint does not fail the job until 3 consecutive runs see nothing new (now 0/3). What the last 1 run(s) added, oldest first: 1 endpoint(s) ($GIST_LABEL). To enforce it as it stands, set auto_whitelist_unsettled: enforce (README, \"A whitelist that does not settle\")."
+  check "no enforcing announcement" file_lacks "$CASE_DIR/teardown.out" "the next run enforces"
+  check "the log lists the run" file_has_text "$CASE_DIR/teardown.out" \
+    "  iteration 25 (run $RUN_ID): 1 outside the whitelist, 1 added, 0 removed: $GIST_LABEL"
+  check "the summary says it" file_has_text "$CASE_DIR/summary.md" \
+    "**The whitelist has not settled after 25 runs** (\`auto_whitelist_max_iterations\`: 25). It keeps learning and is not enforced"
+  check "the summary's row" file_has_text "$CASE_DIR/summary.md" "| 25 | $RUN_ID | 1 | 1 | 0 | \`$GIST_LABEL\` |"
+  check "the state records the run" eq "$(jqf '.recent_runs | tojson' auto_whitelist_state.json)" \
+    "[{\"iteration\":25,\"run_id\":\"$RUN_ID\",\"outside\":1,\"added\":1,\"removed\":0,\"names\":[\"$GIST_LABEL\"]}]"
+  run_step finalize
+  check "finalize passes" eq "$?" 0
+
+  # Far past the budget, with what the earlier runs added in the state: the
+  # last 5 runs are kept, 20 names each; the warning names 10, newest run
+  # first, each once.
+  new_case unsettled_keeps_learning_past_max_iterations_later
+  one_eligible 30 1
+  seed_state '.recent_runs = [
+    {iteration: 26, run_id: "8100", outside: 2, added: 2, removed: 0, names: ["TCP r26a.example.com:443", "TCP r26b.example.com:443"]},
+    {iteration: 27, run_id: "8101", outside: 3, added: 3, removed: 0, names: ["TCP r27a.example.com:443", "TCP r27b.example.com:443", "TCP r27c.example.com:443"]},
+    {iteration: 28, run_id: "8102", outside: 1, added: 0, removed: 1, names: []},
+    {iteration: 29, run_id: "8103", outside: 4, added: 4, removed: 0, names: ["TCP r29a.example.com:443", "TCP r29b.example.com:443", "TCP r27a.example.com:443", "UDP r29d.example.com:53"]},
+    {iteration: 30, run_id: "8104", outside: 25, added: 25, removed: 0,
+     names: [range(1; 21) | "TCP r30-\(if . < 10 then "0" else "" end)\(.).example.com:443"]}]'
+  run_step setup
+  check "later: setup succeeds" eq "$?" 0
+  check "later: learning, not settled" eq "$(jqf '.start_mode + "/" + .start_reason' auto_whitelist_config.json)" "learning/unsettled"
+  check "later: the setup says so" file_has_text "$CASE_DIR/setup.out" \
+    "Mode: LEARNING, NOT SETTLED (iteration 31; 30 runs, past auto_whitelist_max_iterations (25), and 1/3 consecutive runs without a new endpoint, 2 endpoints)."
+  check "later: no warning at the setup" eq "$(warnings_of "$CASE_DIR/setup.out")" 0
+  check "later: the config carries the 5 runs" eq "$(jqf '[.recent_runs[].iteration] | tojson' auto_whitelist_config.json)" "[26,27,28,29,30]"
+  gist_exception
+  run_step teardown
+  check "later: learning verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" learning
+  check "later: learned" file_has "$STUB_DIR/augment_called" called
+  check "later: counter reset, still not settled" eq "$(jqf '"\(.iteration)/\(.stable_count)/\(.mode)/\(.mode_reason)"' auto_whitelist_state.json)" "31/0/learning/unsettled"
+  check "later: the last 5 runs kept" eq "$(jqf '[.recent_runs[].iteration] | tojson' auto_whitelist_state.json)" "[27,28,29,30,31]"
+  check "later: 20 names a run at most" eq "$(jqf '[.recent_runs[].names | length] | tojson' auto_whitelist_state.json)" "[3,0,4,20,1]"
+  check "later: one warning" eq "$(warnings_of "$CASE_DIR/teardown.out")" 1
+  check "later: the warning's counts and names" file_has_text "$CASE_DIR/teardown.out" \
+    "has not settled after 31 runs (auto_whitelist_max_iterations: 25). It keeps learning and is not enforced: a new endpoint does not fail the job until 3 consecutive runs see nothing new (now 0/3). What the last 5 run(s) added, oldest first: 3, 0, 4, 25, 1 endpoint(s) ($GIST_LABEL, TCP r30-01.example.com:443, TCP r30-02.example.com:443, TCP r30-03.example.com:443, TCP r30-04.example.com:443, TCP r30-05.example.com:443, TCP r30-06.example.com:443, TCP r30-07.example.com:443, TCP r30-08.example.com:443, TCP r30-09.example.com:443, and 23 more additions)."
+  check "later: the dropped run is not named" file_lacks "$CASE_DIR/teardown.out" "r26a"
+  check "later: the summary's rows, oldest first" eq "$(grep -E '^\| (27|28|29|30|31) \|' "$CASE_DIR/summary.md" | cut -d'|' -f2 | tr -d ' ' | tr '\n' ',')" "27,28,29,30,31,"
+  check "later: a row past 10 names" file_has_text "$CASE_DIR/summary.md" \
+    "| 30 | 8104 | 25 | 25 | 0 | \`TCP r30-01.example.com:443\`, \`TCP r30-02.example.com:443\`, \`TCP r30-03.example.com:443\`, \`TCP r30-04.example.com:443\`, \`TCP r30-05.example.com:443\`, \`TCP r30-06.example.com:443\`, \`TCP r30-07.example.com:443\`, \`TCP r30-08.example.com:443\`, \`TCP r30-09.example.com:443\`, \`TCP r30-10.example.com:443\` and 15 more |"
+  check "later: a run that added nothing" file_has_text "$CASE_DIR/summary.md" "| 28 | 8102 | 1 | 0 | 1 |  |"
+  run_step finalize
+  check "later: finalize passes" eq "$?" 0
+
+  # The same whitelist with an empty AW_UNSETTLED (an empty input): learn.
+  new_case unsettled_keeps_learning_past_max_iterations_empty
+  one_eligible 40 0
+  run_step setup AW_UNSETTLED=
+  check "empty: learning, not settled" eq "$(jqf '.unsettled + "/" + .start_mode + "/" + .start_reason' auto_whitelist_config.json)" "learn/learning/unsettled"
+
+  # Exactly at the budget (25 runs saved, 25 allowed): "at", not "past".
+  new_case unsettled_keeps_learning_past_max_iterations_at
+  one_eligible 25 0
+  run_step setup
+  check "at: learning, not settled" eq "$(jqf '.start_mode + "/" + .start_reason' auto_whitelist_config.json)" "learning/unsettled"
+  check "at: the setup says at" file_has_text "$CASE_DIR/setup.out" \
+    "Mode: LEARNING, NOT SETTLED (iteration 26; 25 runs, at auto_whitelist_max_iterations (25), and 0/3 consecutive runs"
+  finish_case unsettled_keeps_learning_past_max_iterations
+}
+
+# A whitelist past max_iterations that then settles is enforced, as one that
+# settles within the budget is: stability is the one way to enforcement.
+scenario_unsettled_settles_after_max_iterations() {
+  begin unsettled_settles_after_max_iterations
+  one_eligible 30 2
+  run_step setup
+  check "setup succeeds" eq "$?" 0
+  check "learning, not settled yet" eq "$(jqf '.start_mode + "/" + .start_reason' auto_whitelist_config.json)" "learning/unsettled"
+  run_step teardown
+  check "teardown succeeds" eq "$?" 0
+  check "a run with nothing new is stable" eq "$(jqf '.run_stable' auto_whitelist_verdict.json)" true
+  check "third stable run: the next run enforces" eq "$(jqf '"\(.iteration)/\(.stable_count)/\(.mode)/\(.mode_reason)"' auto_whitelist_state.json)" "31/3/enforcing/stable"
+  check "announced" file_has_text "$CASE_DIR/teardown.out" "The whitelist is settled (3 consecutive runs without a new endpoint): the next run ENFORCES it."
+  check "no warning" eq "$(warnings_of "$CASE_DIR/teardown.out")" 0
+  check "the summary does not say it keeps learning" file_lacks "$CASE_DIR/summary.md" "has not settled"
+  check "the run is recorded" eq "$(jqf '.recent_runs[-1] | "\(.iteration)/\(.added)/\(.outside)"' auto_whitelist_state.json)" "31/0/0"
+  run_step finalize
+  check "finalize passes" eq "$?" 0
+
+  # The next run enforces: a new endpoint fails it and is not learned.
+  new_case unsettled_settles_after_max_iterations_next
+  one_eligible 31 3
+  run_step setup
+  check "next: enforcing, stable" eq "$(jqf '.start_mode + "/" + .start_reason' auto_whitelist_config.json)" "enforcing/stable"
+  gist_exception
+  run_step teardown
+  check "next: violation" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" violation
+  check "next: nothing learned" no_file "$STUB_DIR/augment_called"
+  check "next: still enforcing" eq "$(jqf '"\(.mode)/\(.mode_reason)"' auto_whitelist_state.json)" "enforcing/stable"
+  check "next: no not-settled warning" file_lacks "$CASE_DIR/teardown.out" "has not settled"
+  run_step finalize
+  check "next: finalize fails the job" eq "$?" 1
+  finish_case unsettled_settles_after_max_iterations
+}
+
+# auto_whitelist_unsettled takes learn or enforce, in any case; anything else
+# stops the setup before it reads an artifact, with the value on one line.
+scenario_unsettled_input_is_checked() {
+  begin unsettled_input_is_checked
+  local value
+  for value in warn fail "learn
+::error::injected"; do
+    new_case unsettled_input_is_checked_value
+    one_eligible 30 0
+    run_step setup "AW_UNSETTLED=$value"
+    check "'$value': setup fails" eq "$?" 1
+    check "'$value': says why" file_has_text "$CASE_DIR/setup.out" "::error::auto_whitelist_unsettled must be learn or enforce (got '"
+    check "'$value': on one line" eq "$(grep -c '^::error::' "$CASE_DIR/setup.out")" 1
+    check "'$value': nothing listed" eq "$(grep -c 'actions/artifacts' "$STUB_DIR/calls.log")" 0
+    check "'$value': no config" no_file "$(wd)/auto_whitelist_config.json"
+  done
+  new_case unsettled_input_is_checked_learn
+  one_eligible 30 0
+  run_step setup AW_UNSETTLED=LEARN
+  check "LEARN: learning, not settled" eq "$(jqf '.unsettled + "/" + .start_mode + "/" + .start_reason' auto_whitelist_config.json)" "learn/learning/unsettled"
+  finish_case unsettled_input_is_checked
+}
+
+# promote_exceptions acts on enforcing runs only. With learn a whitelist past
+# max_iterations that has not settled is learning, and promotion changes
+# nothing; once it settles, it is enforced and promotion adds the endpoints
+# outside it. With enforce a whitelist past max_iterations is enforced, and
+# promotion adds them, as before the input.
+scenario_promote_with_each_unsettled_value() {
+  begin promote_with_each_unsettled_value
+  # learn, not settled: a learning run, whatever promote says.
+  local promote
+  for promote in true false; do
+    new_case promote_learn_unsettled
+    one_eligible 30 0
+    run_step setup
+    gist_exception
+    run_step teardown "AW_PROMOTE=$promote"
+    check "learn, not settled, promote $promote: learning" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" learning
+    check "learn, not settled, promote $promote: learned" eq "$(jqf '[.whitelists[0].endpoints[].domain] | index("gist.githubusercontent.com") != null' auto_whitelist.json)" true
+    check "learn, not settled, promote $promote: no promotion said" file_lacks "$CASE_DIR/teardown.out" "PROMOTED"
+    check "learn, not settled, promote $promote: still not settled" eq "$(jqf '"\(.mode)/\(.mode_reason)"' auto_whitelist_state.json)" "learning/unsettled"
+    check "learn, not settled, promote $promote: the warning" file_has "$CASE_DIR/teardown.out" "^::warning::auto_whitelist: the whitelist has not settled after 31 runs"
+    run_step finalize
+    check "learn, not settled, promote $promote: passes" eq "$?" 0
+  done
+
+  # learn, settled: an enforcing run; promotion adds, its absence fails.
+  new_case promote_learn_settled
+  one_eligible 30 3
+  run_step setup
+  check "learn, settled: enforcing" eq "$(jqf '.start_mode + "/" + .start_reason' auto_whitelist_config.json)" "enforcing/stable"
+  gist_exception
+  run_step teardown AW_PROMOTE=true
+  check "learn, settled, promote: promoted" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" promoted
+  check "learn, settled, promote: added" eq "$(jqf '[.whitelists[0].endpoints[].domain] | index("gist.githubusercontent.com") != null' auto_whitelist.json)" true
+  check "learn, settled, promote: said" file_has "$CASE_DIR/teardown.out" "PROMOTED"
+  check "learn, settled, promote: still enforcing" eq "$(jqf '"\(.stable_count)/\(.mode)/\(.mode_reason)"' auto_whitelist_state.json)" "3/enforcing/stable"
+  check "learn, settled, promote: the run is recorded" eq "$(jqf '.recent_runs[-1] | "\(.iteration)/\(.added)/\(.names[0])"' auto_whitelist_state.json)" "31/1/$GIST_LABEL"
+  check "learn, settled, promote: no not-settled warning" file_lacks "$CASE_DIR/teardown.out" "has not settled"
+  run_step finalize
+  check "learn, settled, promote: passes" eq "$?" 0
+  new_case promote_learn_settled_off
+  one_eligible 30 3
+  run_step setup
+  gist_exception
+  run_step teardown AW_PROMOTE=false
+  check "learn, settled, no promote: violation" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" violation
+  check "learn, settled, no promote: not recorded as learned" eq "$(jqf '.recent_runs | length' auto_whitelist_state.json)" 0
+  run_step finalize
+  check "learn, settled, no promote: fails" eq "$?" 1
+
+  # enforce, not settled: an enforcing run by max_iterations; promotion
+  # adds, its absence fails.
+  new_case promote_enforce_unsettled
+  one_eligible 30 0
+  run_step setup AW_UNSETTLED=enforce
+  check "enforce, not settled: enforcing" eq "$(jqf '.start_mode + "/" + .start_reason' auto_whitelist_config.json)" "enforcing/max_iterations"
+  gist_exception
+  run_step teardown AW_PROMOTE=true
+  check "enforce, not settled, promote: promoted" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" promoted
+  check "enforce, not settled, promote: added" eq "$(jqf '[.whitelists[0].endpoints[].domain] | index("gist.githubusercontent.com") != null' auto_whitelist.json)" true
+  check "enforce, not settled, promote: still enforcing" eq "$(jqf '"\(.stable_count)/\(.mode)/\(.mode_reason)"' auto_whitelist_state.json)" "0/enforcing/max_iterations"
+  check "enforce, not settled, promote: no not-settled warning" file_lacks "$CASE_DIR/teardown.out" "has not settled"
+  run_step finalize
+  check "enforce, not settled, promote: passes" eq "$?" 0
+  new_case promote_enforce_unsettled_off
+  one_eligible 30 0
+  run_step setup AW_UNSETTLED=enforce
+  gist_exception
+  run_step teardown AW_PROMOTE=false
+  check "enforce, not settled, no promote: violation" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" violation
+  check "enforce, not settled, no promote: nothing learned" no_file "$STUB_DIR/augment_called"
+  run_step finalize
+  check "enforce, not settled, no promote: fails" eq "$?" 1
+  finish_case promote_with_each_unsettled_value
+}
+
+# The state keeps its format: a state saved before recent_runs existed, or
+# with a recent_runs this version cannot read, loads; what it holds is put on
+# one line before it reaches a workflow command or the summary. A config
+# written by a setup before auto_whitelist_unsettled is read as that setup
+# meant it: a whitelist past max_iterations is enforced.
+scenario_older_states_and_configs_load() {
+  begin older_states_and_configs_load
+  # A state as action 1.2.8 saved it for a whitelist enforced by
+  # max_iterations.
+  one_eligible 30 0
+  seed_state '{format: 2, artifact_name: "edamame-auto-whitelist-ubuntu-latest-linux-x64", iteration: 30, stable_count: 0,
+    mode: "enforcing", mode_reason: "max_iterations", last_verdict: "violation", last_removed_count: 0,
+    updated_at: "2026-12-05T12:55:28Z", run_id: "8001", run_attempt: "1", workflow: ".github/workflows/release.yml",
+    branch: "main", runner_os: "Linux", runner_arch: "X64"}'
+  run_step setup
+  check "1.2.8 state: setup succeeds" eq "$?" 0
+  check "1.2.8 state: learning again, not settled" eq "$(jqf '.start_mode + "/" + .start_reason' auto_whitelist_config.json)" "learning/unsettled"
+  check "1.2.8 state: no runs carried" eq "$(jqf '.recent_runs | tojson' auto_whitelist_config.json)" "[]"
+  gist_exception
+  run_step teardown
+  check "1.2.8 state: learning verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" learning
+  check "1.2.8 state: the format is unchanged" eq "$(jqf '.format' auto_whitelist_state.json)" 2
+  check "1.2.8 state: this run recorded" eq "$(jqf '[.recent_runs[].iteration] | tojson' auto_whitelist_state.json)" "[31]"
+  run_step finalize
+  check "1.2.8 state: passes" eq "$?" 0
+
+  # recent_runs that is not a list.
+  new_case older_states_and_configs_load_string
+  one_eligible 30 0
+  seed_state '.recent_runs = "not a list"'
+  run_step setup
+  check "a string: setup succeeds" eq "$?" 0
+  check "a string: read as none" eq "$(jqf '.recent_runs | tojson' auto_whitelist_config.json)" "[]"
+
+  # Entries that are not runs, values out of shape, text with control
+  # characters, a backtick and a bar.
+  new_case older_states_and_configs_load_junk
+  one_eligible 30 0
+  seed_state '.recent_runs = ["junk", 5, null,
+    {iteration: -1, run_id: "77\n::error::run", outside: "many", added: 2.7, removed: null,
+     names: ["TCP a|b`c.example.com:443\n::error::injected", 7, {}]}]'
+  run_step setup
+  check "junk: setup succeeds" eq "$?" 0
+  check "junk: only the run is kept, cleaned" eq "$(jqf '.recent_runs | tojson' auto_whitelist_config.json)" \
+    '[{"iteration":null,"run_id":"77?::error::run","outside":null,"added":2,"removed":null,"names":["TCP a|b`c.example.com:443?::error::injected","7","{}"]}]'
+  run_step teardown
+  check "junk: teardown succeeds" eq "$?" 0
+  check "junk: no workflow command from the state" eq "$(grep -c '^::error::' "$CASE_DIR/teardown.out")" 0
+  check "junk: the warning has the name on its line, neutralized" file_has_text "$CASE_DIR/teardown.out" "TCP a?b?c.example.com:443?::error::injected"
+  check "junk: the summary escapes the bar and the backtick" file_has_text "$CASE_DIR/summary.md" \
+    "| ? | 77?::error::run | ? | 2 | ? | \`TCP a\\|b'c.example.com:443?::error::injected\`, \`7\`, \`{}\` |"
+  check "junk: the summary has no line from the state" eq "$(grep -c '^::error::' "$CASE_DIR/summary.md")" 0
+  run_step finalize
+  check "junk: passes" eq "$?" 0
+
+  # A config from a setup before auto_whitelist_unsettled (no unsettled, no
+  # recent_runs): the teardown enforces at the budget, as that setup did.
+  new_case older_states_and_configs_load_config
+  one_eligible 24 0
+  run_step setup
+  jq 'del(.unsettled, .recent_runs)' "$(wd)/auto_whitelist_config.json" > "$(wd)/config.tmp" && mv "$(wd)/config.tmp" "$(wd)/auto_whitelist_config.json"
+  gist_exception
+  run_step teardown
+  check "old config: teardown succeeds" eq "$?" 0
+  check "old config: the next run enforces by max_iterations" eq "$(jqf '"\(.iteration)/\(.mode)/\(.mode_reason)"' auto_whitelist_state.json)" "25/enforcing/max_iterations"
+  check "old config: no not-settled warning" file_lacks "$CASE_DIR/teardown.out" "has not settled"
+  check "old config: this run recorded" eq "$(jqf '[.recent_runs[].iteration] | tojson' auto_whitelist_state.json)" "[25]"
+  finish_case older_states_and_configs_load
+}
+
+# The input reaches the script: action.yml declares it with the default
+# learn and passes it to the setup step, and the lifecycle test's feature
+# workflow, which must reach an enforcing run within a few iterations,
+# pins enforce.
+scenario_unsettled_input_reaches_the_setup() {
+  begin unsettled_input_reaches_the_setup
+  local feature="$ROOT/.github/workflows/test_auto_whitelist_feature.yml"
+  check "the input's default is learn" eq "$(awk '
+      { line = $0; sub(/\r$/, "", line) }
+      line == "  auto_whitelist_unsettled:" { inside = 1; next }
+      inside && line ~ /^  [a-z]/ { exit }
+      inside && line ~ /^    default: / { print line }' "$ROOT/action.yml")" '    default: "learn"'
+  check "the setup step gets it" eq "$(step_block "Set up the auto-whitelist" | grep -cxF "        AW_UNSETTLED: \${{ inputs.auto_whitelist_unsettled }}")" 1
+  check "the teardown step does not need it" eq "$(step_block "Check and learn the auto-whitelist" | grep -c 'AW_UNSETTLED')" 0
+  check "the feature workflow pins enforce" eq "$(tr -d '\r' < "$feature" | grep -cxF '          auto_whitelist_unsettled: "enforce"')" 1
+  finish_case unsettled_input_reaches_the_setup
+}
+
+# Names reach the log as data. Every name the log prints (the endpoints
+# outside the whitelist, the endpoints added, the runs kept in the state, the
+# warning) shows "##[", a new line and a % escape with "?" in their place.
+scenario_names_reach_the_log_as_data() {
+  begin names_reach_the_log_as_data
+  one_eligible 30 0
+  seed_state '.recent_runs = [{iteration: 30, run_id: "8104\n::error::run", outside: 4, added: 4, removed: 0,
+    names: ["TCP ##[error]old.example.com:443", "TCP ::warning::old.example.com:443",
+            "TCP %0A::error::old.example.com:443", "TCP old.example.com\n::warning::forged-old:443"]}]'
+  run_step setup
+  check "setup succeeds" eq "$?" 0
+  jq -n '{success: true, evaluated: 7, conforming: 3, non_conforming: [
+      {name: "##[error]x.example.com", process: "python3", owner: "FASTLY"},
+      {name: "::warning::x.example.com", process: "py\n##[group]proc", owner: "FASTLY"},
+      {name: "%0A::error::x.example.com", process: "python3", owner: "%0A::error::owner"},
+      {name: "x.example.com\n::warning::forged", process: "python3", owner: "##[add-mask]FASTLY"}]
+    | map({protocol: "TCP", src_ip: "10.1.0.4", src_port: 50123, dst_ip: "185.199.110.133", dst_port: 443,
+           dst_domain: .name, as_number: 54113, as_owner: .owner, process: .process,
+           last_activity: "2026-09-29T10:05:00Z", reason: "Domain mismatch"})}' > "$STUB_DIR/evaluate.json"
+  echo 1 > "$STUB_DIR/evaluate_rc"
+  jq -n '["##[error]x.example.com", "::warning::x.example.com", "%0A::error::x.example.com", "x.example.com\n::warning::forged"]
+    | map({domain: ., port: 443, protocol: "TCP"})' > "$STUB_DIR/augment_added.json"
+  run_step teardown
+  check "teardown succeeds" eq "$?" 0
+  check "learning, not settled" eq "$(jqf '.next_mode + "/" + .next_reason' auto_whitelist_verdict.json)" "learning/unsettled"
+  check "no ##[ in the log" eq "$(grep -c '##\[' "$CASE_DIR/teardown.out")" 0
+  check "no line starts a workflow command but the action's own" \
+    eq "$(grep -E '^[[:space:]]*::' "$CASE_DIR/teardown.out" | grep -cvE '^::(warning|notice|error)::auto_whitelist')" 0
+  check "no % in a warning" eq "$(grep '^::warning::' "$CASE_DIR/teardown.out" | grep -c '%')" 0
+  check "one warning" eq "$(warnings_of "$CASE_DIR/teardown.out")" 1
+  check "the warning names them, neutralized" file_has_text "$CASE_DIR/teardown.out" \
+    "(TCP ???error?x.example.com:443, TCP ::warning::x.example.com:443, TCP ?0A::error::x.example.com:443, TCP x.example.com?::warning::forged:443, TCP ???error?old.example.com:443, TCP ::warning::old.example.com:443, TCP ?0A::error::old.example.com:443, TCP old.example.com?::warning::forged-old:443)"
+  check "the run kept in the state, neutralized" file_has_text "$CASE_DIR/teardown.out" \
+    "  iteration 30 (run 8104?::error::run): 4 outside the whitelist, 4 added, 0 removed: TCP ???error?old.example.com:443,"
+  check "an endpoint outside the whitelist, neutralized" file_has_text "$CASE_DIR/teardown.out" \
+    "  - TCP x.example.com?::warning::forged 185.199.110.133:443 process=python3 AS54113 ???add-mask?FASTLY"
+  check "a process, neutralized" file_has_text "$CASE_DIR/teardown.out" "process=py????group?proc AS54113 FASTLY"
+  check "an owner, neutralized" file_has_text "$CASE_DIR/teardown.out" "AS54113 ?0A::error::owner"
+  check "an endpoint added, neutralized" file_has_text "$CASE_DIR/teardown.out" "  - TCP ???error?x.example.com  ports=443 "
+  check "the state keeps the names on one line" eq "$(jqf '.recent_runs[-1].names | tojson' auto_whitelist_state.json)" \
+    '["TCP ##[error]x.example.com:443","TCP ::warning::x.example.com:443","TCP %0A::error::x.example.com:443","TCP x.example.com?::warning::forged:443"]'
+  run_step finalize
+  check "finalize passes" eq "$?" 0
+  finish_case names_reach_the_log_as_data
+}
+
+# A run that added nothing says what it saw: a clean run past max_iterations
+# (the first run after a 1.2.8 state enforced by max_iterations, here) saw
+# nothing new; runs that saw endpoints outside the whitelist, or removed
+# some, are counted apart, and so are runs recorded without their counts.
+scenario_unsettled_warning_says_what_the_runs_saw() {
+  begin unsettled_warning_says_what_the_runs_saw
+  one_eligible 30 0
+  seed_state '{format: 2, artifact_name: "edamame-auto-whitelist-ubuntu-latest-linux-x64", iteration: 30, stable_count: 0,
+    mode: "enforcing", mode_reason: "max_iterations", last_verdict: "conforming", last_removed_count: 0,
+    updated_at: "2026-12-05T12:55:28Z", run_id: "8001", run_attempt: "1", workflow: ".github/workflows/release.yml",
+    branch: "main", runner_os: "Linux", runner_arch: "X64"}'
+  run_step setup
+  run_step teardown
+  check "clean: teardown succeeds" eq "$?" 0
+  check "clean: a stable learning run" eq "$(jqf '"\(.verdict)/\(.run_stable)"' auto_whitelist_verdict.json)" "learning/true"
+  check "clean: still not settled" eq "$(jqf '"\(.iteration)/\(.stable_count)/\(.mode)/\(.mode_reason)"' auto_whitelist_state.json)" "31/1/learning/unsettled"
+  check "clean: the warning says the run saw nothing new" file_has_text "$CASE_DIR/teardown.out" \
+    "(now 1/3). The last 1 run(s) saw nothing new and added nothing. To enforce it as it stands"
+  check "clean: no false reason" file_lacks "$CASE_DIR/teardown.out" "outside the whitelist or removed"
+  run_step finalize
+  check "clean: passes" eq "$?" 0
+
+  new_case unsettled_warning_says_what_the_runs_saw_mixed
+  one_eligible 30 0
+  seed_state '.recent_runs = [
+    {iteration: 28, run_id: "8102", outside: 2, added: 0, removed: 0, names: []},
+    {iteration: 29, run_id: "8103", outside: "many", added: 0, removed: 0, names: []},
+    {iteration: 30, run_id: "8104", outside: 0, added: 0, removed: 1, names: []}]'
+  run_step setup
+  run_step teardown
+  check "mixed: teardown succeeds" eq "$?" 0
+  check "mixed: each run counted once" file_has_text "$CASE_DIR/teardown.out" \
+    "The last 4 run(s) added nothing: 1 saw nothing new, 2 saw endpoints outside the whitelist or removed endpoints from it, 1 carry no record of what they saw. To enforce it"
+  finish_case unsettled_warning_says_what_the_runs_saw
+}
+
+# What a run records of itself, and what the warning makes of the records:
+# the endpoints outside the whitelist, those added and those removed are
+# three counts; a name is cut to 200 characters; a name several runs added
+# is named once.
+scenario_unsettled_record_counts_and_names() {
+  begin unsettled_record_counts_and_names
+  one_eligible 30 0
+  seed_state '.recent_runs = [
+    {iteration: 29, run_id: "8103", outside: 2, added: 2, removed: 0, names: ["TCP a.example.com:443", "TCP b.example.com:443"]},
+    {iteration: 30, run_id: "8104", outside: 2, added: 2, removed: 0, names: ["TCP a.example.com:443", "TCP c.example.com:443"]}]'
+  run_step setup
+  local long
+  long="$(printf 'l%.0s' $(seq 1 240)).example.com"
+  jq -n --arg long "$long" '{success: true, evaluated: 6, conforming: 3, non_conforming: [
+      "gist.githubusercontent.com", $long, "folded.example.com"]
+    | map({protocol: "TCP", src_ip: "10.1.0.4", src_port: 50123, dst_ip: "185.199.110.133", dst_port: 443,
+           dst_domain: ., as_number: 54113, as_owner: "FASTLY", process: "python3",
+           last_activity: "2026-09-29T10:05:00Z", reason: "Domain mismatch"})}' > "$STUB_DIR/evaluate.json"
+  echo 1 > "$STUB_DIR/evaluate_rc"
+  jq -n --arg long "$long" '["gist.githubusercontent.com", $long] | map({domain: ., port: 443, protocol: "TCP"})' \
+    > "$STUB_DIR/augment_added.json"
+  echo '["raw.githubusercontent.com"]' > "$STUB_DIR/augment_remove.json"
+  run_step teardown
+  check "teardown succeeds" eq "$?" 0
+  check "three counts: outside, added, removed" eq "$(jqf '.recent_runs[-1] | "\(.outside)/\(.added)/\(.removed)"' auto_whitelist_state.json)" "3/2/1"
+  check "the verdict agrees" eq "$(jqf '"\(.non_conforming | length)/\(.added | length)/\(.removed_count)"' auto_whitelist_verdict.json)" "3/2/1"
+  check "a long name is cut to 200 characters" eq "$(jqf '.recent_runs[-1].names | map(length) | tojson' auto_whitelist_state.json)" "[34,200]"
+  check "the cut name starts as the name" eq "$(jqf '.recent_runs[-1].names[1][0:8]' auto_whitelist_state.json)" "TCP llll"
+  check "the log line of the run" file_has_text "$CASE_DIR/teardown.out" \
+    "  iteration 31 (run $RUN_ID): 3 outside the whitelist, 2 added, 1 removed: $GIST_LABEL, TCP llll"
+  check "a name two runs added is named once" file_has_text "$CASE_DIR/teardown.out" \
+    "What the last 3 run(s) added, oldest first: 2, 2, 2 endpoint(s) ($GIST_LABEL, TCP $(printf 'l%.0s' $(seq 1 196)), TCP a.example.com:443, TCP c.example.com:443, TCP b.example.com:443, and 1 more additions)."
+  finish_case unsettled_record_counts_and_names
+}
+
+# A refused check certifies nothing and says nothing about settling; a
+# config whose setting this version does not know is read as enforce, the
+# behaviour of every version before the setting.
+scenario_unsettled_refused_and_unknown_setting() {
+  begin unsettled_refused_and_unknown_setting
+  one_eligible 30 0
+  run_step setup
+  echo '{"success": false, "error": "capture is not running: no traffic was observed to check against the whitelist"}' > "$STUB_DIR/evaluate.json"
+  echo 2 > "$STUB_DIR/evaluate_rc"
+  run_step teardown
+  check "refused: teardown records it" eq "$?" 0
+  check "refused verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" refused
+  check "refused: no not-settled warning" file_lacks "$CASE_DIR/teardown.out" "has not settled"
+  check "refused: nothing about settling in the summary" file_lacks "$CASE_DIR/summary.md" "has not settled"
+  check "refused: no run recorded" eq "$(jqf '.recent_runs | length' auto_whitelist_state.json)" 0
+
+  new_case unsettled_refused_and_unknown_setting_config
+  one_eligible 30 0
+  run_step setup
+  jq '.unsettled = "Learn later"' "$(wd)/auto_whitelist_config.json" > "$(wd)/config.tmp" && mv "$(wd)/config.tmp" "$(wd)/auto_whitelist_config.json"
+  gist_exception
+  run_step teardown
+  check "unknown setting: teardown succeeds" eq "$?" 0
+  check "unknown setting: read as enforce" eq "$(jqf '"\(.iteration)/\(.mode)/\(.mode_reason)"' auto_whitelist_state.json)" "31/enforcing/max_iterations"
+  check "unknown setting: no not-settled warning" file_lacks "$CASE_DIR/teardown.out" "has not settled"
+  finish_case unsettled_refused_and_unknown_setting
+}
+
+# recent_runs travels between the steps in files, never as an argument: five
+# runs of 20 names of 200 characters pass the 32 K characters a whole command
+# line may hold on Windows. A jq that records any argument longer than 8 KiB
+# stands in for the real one.
+scenario_recent_runs_travel_in_files() {
+  begin recent_runs_travel_in_files
+  # A wrapper that called itself would never return.
+  if [[ "$REAL_JQ" != /* ]]; then
+    check "jq has a path ($REAL_JQ)" false
+    finish_case recent_runs_travel_in_files
+    return
+  fi
+  cat > "$CASE_DIR/bin/jq" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if ((\${#a} > 8192)); then echo "\${#a}" >> "\$STUB_DIR/long_args.log"; fi
+done
+exec "$REAL_JQ" "\$@"
+STUB
+  chmod +x "$CASE_DIR/bin/jq"
+  one_eligible 30 0
+  # $i and $n are jq variables.
+  # shellcheck disable=SC2016
+  seed_state '.recent_runs = [range(26; 31) as $i | {iteration: $i, run_id: "8\($i)", outside: 20, added: 20, removed: 0,
+    names: [range(20) as $n | "TCP \($i)-\($n)-" + ("x" * 180) + ".example.com:443"]}]'
+  run_step setup
+  check "setup succeeds" eq "$?" 0
+  check "the config carries the five runs" eq "$(jqf '.recent_runs | map(.names | length) | tojson' auto_whitelist_config.json)" "[20,20,20,20,20]"
+  gist_exception
+  run_step teardown
+  check "teardown succeeds" eq "$?" 0
+  check "the state keeps the last five" eq "$(jqf '[.recent_runs[].iteration] | tojson' auto_whitelist_state.json)" "[27,28,29,30,31]"
+  check "no argument past 8 KiB" no_file "$STUB_DIR/long_args.log"
+  finish_case recent_runs_travel_in_files
+}
+
+# forged_commands FILE: how many lines of FILE the runner would act on that
+# the action did not write. A line holds "##[" (the runner's older parser acts
+# on it anywhere), or starts with "::" once leading whitespace is removed and
+# is not one of the action's own ::warning::, ::notice:: or ::error:: lines
+# (each starts "::<kind>::auto_whitelist"), or is one of those and holds a %
+# (an escape the runner decodes). A carriage return ends a line for the
+# runner as a new line does; any byte that is not printable ASCII counts as
+# whitespace, which is wider than the runner's.
+forged_commands() {
+  LC_ALL=C awk '
+    { n = split($0, piece, "\r")
+      for (i = 1; i <= n; i++) {
+        p = piece[i]
+        if (index(p, "##[")) { bad++; continue }
+        sub(/^[^!-~]+/, "", p)
+        if (p ~ /^::/ && (p !~ /^::(warning|notice|error)::auto_whitelist/ || index(p, "%"))) bad++
+      } }
+    END { print bad + 0 }' "$1"
+}
+
+# Every field a teardown log line prints is data, whatever it holds: given
+# "##[error]", a new line followed by "::error::", "%0A" or a leading "::",
+# no field leaves a line the runner acts on, and no line starts with a
+# field, an empty one included (the protocol here): each line of the lists
+# starts with "  - ". The fields: the protocol, name, address, port, process,
+# AS number and owner of an endpoint outside the whitelist; the protocol,
+# names, addresses, port, port ranges and AS number of an endpoint added; the
+# run id and names of a run kept in the state.
+scenario_every_logged_field_is_data() {
+  begin every_logged_field_is_data
+  one_eligible 30 0
+  seed_state '.recent_runs = [{iteration: 30, run_id: "##[error]run\n::error::run%0A", outside: 1, added: 2, removed: 0,
+    names: ["::error::n", "x\n##[error]y"]}]'
+  run_step setup
+  check "setup succeeds" eq "$?" 0
+  jq -n '{success: true, evaluated: 4, conforming: 2, non_conforming: [
+      {protocol: "TCP\n::error::proto", src_ip: "10.1.0.4", src_port: 50123, dst_ip: "1.2.3.4\n::error::ip",
+       dst_port: "443##[error]port", dst_domain: "::warning::dom", as_number: "%0A::error::as",
+       as_owner: "own\n::error::owner", process: "##[group]proc", last_activity: "2026-09-29T10:05:00Z", reason: "Domain mismatch"},
+      {protocol: "", src_ip: "10.1.0.4", src_port: 50124, dst_ip: "", dst_port: "", dst_domain: "::error::empty",
+       as_number: null, as_owner: "", process: "", last_activity: "2026-09-29T10:05:00Z", reason: "Domain mismatch"}]}' \
+    > "$STUB_DIR/evaluate.json"
+  echo 1 > "$STUB_DIR/evaluate_rc"
+  jq -n '[
+      {protocol: "", domain: "::error::d1", port: "8443\n::error::port"},
+      {protocol: "UDP\n::error::p", ips: ["10.0.0.1", "##[error]ip"],
+       ports: [{start: "1##[error]s", end: "2\n::error::e"}, "53%0A::error::x"]},
+      {protocol: "TCP", ip: "::error::ip3", ports: [], unresolved_only: true, as_number: "##[error]as\n::error::as"},
+      {protocol: "TCP", domains: ["a.example.com", "%0A##[error]d"], port: 443}]' > "$STUB_DIR/augment_added.json"
+  run_step teardown
+  check "teardown succeeds" eq "$?" 0
+  check "learning, not settled" eq "$(jqf '.next_mode + "/" + .next_reason' auto_whitelist_verdict.json)" "learning/unsettled"
+  check "no line the runner would act on" eq "$(forged_commands "$CASE_DIR/teardown.out")" 0
+  check "no carriage return" eq "$(LC_ALL=C grep -c $'\r' "$CASE_DIR/teardown.out")" 0
+  check "outside: every field shown, neutralized" file_has_text "$CASE_DIR/teardown.out" \
+    "  - TCP?::error::proto ::warning::dom 1.2.3.4?::error::ip:443???error?port process=???group?proc AS?0A::error::as own?::error::owner"
+  check "outside: empty fields shown as ?" file_has_text "$CASE_DIR/teardown.out" \
+    "  - ? ::error::empty ?:? process=? AS? "
+  check "added: an empty protocol, a single port" file_has_text "$CASE_DIR/teardown.out" \
+    "  - ? ::error::d1  ports=8443?::error::port "
+  check "added: addresses and port ranges" file_has_text "$CASE_DIR/teardown.out" \
+    "  - UDP?::error::p  10.0.0.1,???error?ip ports=1???error?s-2?::error::e,53?0A::error::x "
+  check "added: an AS number" file_has_text "$CASE_DIR/teardown.out" \
+    "  - TCP  ::error::ip3 ports= AS???error?as?::error::as (unnamed traffic only)"
+  check "added: names" file_has_text "$CASE_DIR/teardown.out" \
+    "  - TCP a.example.com,?0A???error?d  ports=443 "
+  check "the run kept: its run id and names" file_has_text "$CASE_DIR/teardown.out" \
+    "  iteration 30 (run ???error?run?::error::run?0A): 1 outside the whitelist, 2 added, 0 removed: ::error::n, x????error?y"
+  run_step finalize
+  check "finalize passes" eq "$?" 0
+  finish_case every_logged_field_is_data
+}
+
+# An error text the daemon gives reaches the log and the job's error
+# annotation as data, and the posture CLI's error output is shown line by
+# line through the action's filter (scripts/log_filter.sh), none of it
+# dropped: a refused check, an answer that is no check at all, and a
+# learning call that failed.
+scenario_error_texts_reach_the_log_as_data() {
+  begin error_texts_reach_the_log_as_data
+  local forged="it's refused; ##[error]x"$'\n'"::error::forged %0A::error::y"
+  one_eligible 4 2
+  run_step setup
+  jq -n --arg e "$forged" '{success: false, error: $e}' > "$STUB_DIR/evaluate.json"
+  echo 2 > "$STUB_DIR/evaluate_rc"
+  run_step teardown
+  check "refused: teardown records the refusal" eq "$?" 0
+  check "refused: the verdict keeps the text as given" eq "$(jqf '.error' auto_whitelist_verdict.json)" "$forged"
+  check "refused: the log shows it on one line" file_has_text "$CASE_DIR/teardown.out" \
+    "Result: NOT CERTIFIED: it's refused; ## [error]x?::error::forged ?0A::error::y"
+  check "refused: no line the runner would act on" eq "$(forged_commands "$CASE_DIR/teardown.out")" 0
+  run_step finalize
+  check "refused: finalize fails the job" eq "$?" 1
+  check "refused: the annotation shows it, without a %" file_has_text "$CASE_DIR/finalize.out" \
+    "::error::auto_whitelist: this job's traffic could not be checked against the whitelist: it's refused; ## [error]x?::error::forged ?0A::error::y. Nothing is certified."
+  check "refused: finalize: no line the runner would act on" eq "$(forged_commands "$CASE_DIR/finalize.out")" 0
+
+  new_case error_texts_reach_the_log_as_data_no_check
+  one_eligible 4 2
+  run_step setup
+  echo 'not a check' > "$STUB_DIR/evaluate.json"
+  echo 1 > "$STUB_DIR/evaluate_rc"
+  printf '%s\n' "Error: ##[error]x" "::error::forged" $'  \t::warning::w' $'cr\r::error::c' "plain" > "$STUB_DIR/evaluate_stderr"
+  run_step teardown
+  check "no check: the teardown fails" eq "$?" 1
+  check "no check: the action's error" file_has_text "$CASE_DIR/teardown.out" "::error::auto_whitelist: the posture CLI did not check the traffic"
+  check "no check: no line the runner would act on" eq "$(forged_commands "$CASE_DIR/teardown.out")" 0
+  check "no check: every line of the error output is shown" eq "$(grep -cxF -e "Error: ## [error]x" -e ": :error::forged" \
+    -e $'  \t: :warning::w' -e $'cr\r: :error::c' -e "plain" "$CASE_DIR/teardown.out")" 5
+
+  new_case error_texts_reach_the_log_as_data_learning
+  one_eligible 4 2
+  run_step setup
+  wrap_posture
+  jq -n --arg e "$forged" '{success: false, error: $e}' > "$STUB_DIR/augment_answer.json"
+  printf '%s\n' "Error: ##[error]x" "::error::forged" "plain" > "$STUB_DIR/augment_stderr"
+  run_step teardown
+  check "learning failed: the teardown fails" eq "$?" 1
+  check "learning failed: the reason, on one line" file_has_text "$CASE_DIR/teardown.out" \
+    "::error::auto_whitelist: learning from this job's traffic failed (exit 0): it's refused; ## [error]x?::error::forged ?0A::error::y"
+  check "learning failed: no line the runner would act on" eq "$(forged_commands "$CASE_DIR/teardown.out")" 0
+  check "learning failed: every line of the error output is shown" eq "$(grep -cxF -e "Error: ## [error]x" -e ": :error::forged" \
+    -e "plain" "$CASE_DIR/teardown.out")" 3
+  finish_case error_texts_reach_the_log_as_data
+}
+
+# A run kept without a number of endpoints added (a state edited by hand, or
+# damaged) is unknown, never one that added nothing, and a warning that
+# names no endpoint adds no "(, and N more additions)".
+scenario_unsettled_warning_reads_uncounted_runs() {
+  begin unsettled_warning_reads_uncounted_runs
+  one_eligible 30 0
+  seed_state '.recent_runs = [
+    {iteration: 29, run_id: "8103", outside: 0, added: "many", removed: 0, names: []},
+    {iteration: 30, run_id: "8104", outside: 0, added: -1, removed: 0, names: []}]'
+  run_step setup
+  run_step teardown
+  check "uncounted: teardown succeeds" eq "$?" 0
+  check "uncounted: not read as nothing added" file_lacks "$CASE_DIR/teardown.out" "added nothing"
+  check "uncounted: the counts say so" file_has_text "$CASE_DIR/teardown.out" \
+    "What the last 3 run(s) added, oldest first: ?, ?, 0 endpoint(s). A ? is a run whose count was not recorded. To enforce it"
+
+  new_case unsettled_warning_reads_uncounted_runs_unnamed
+  one_eligible 30 0
+  seed_state '.recent_runs = [{iteration: 30, run_id: "8104", outside: 3, added: 3, removed: 0, names: []}]'
+  run_step setup
+  run_step teardown
+  check "unnamed: teardown succeeds" eq "$?" 0
+  check "unnamed: the counts, no empty list of names" file_has_text "$CASE_DIR/teardown.out" \
+    "What the last 2 run(s) added, oldest first: 3, 0 endpoint(s). To enforce it"
+  check "unnamed: no (, and" file_lacks "$CASE_DIR/teardown.out" "(, and"
+  finish_case unsettled_warning_reads_uncounted_runs
+}
+
+# The teardown takes the runs it carries from the config the setup wrote,
+# not from the file the setup left beside it: a setup that left no such
+# file (an earlier version of the action, or a file removed between the
+# steps) still carries the runs.
+scenario_teardown_reads_recent_runs_from_the_config() {
+  begin teardown_reads_recent_runs_from_the_config
+  one_eligible 30 0
+  seed_state '.recent_runs = [{iteration: 30, run_id: "8104", outside: 1, added: 1, removed: 0, names: ["TCP a.example.com:443"]}]'
+  run_step setup
+  check "setup succeeds" eq "$?" 0
+  rm -f "$(wd)/auto_whitelist_recent_runs.json"
+  gist_exception
+  run_step teardown
+  check "teardown succeeds" eq "$?" 0
+  check "the state carries the earlier run and this one" eq "$(jqf '[.recent_runs[].run_id] | tojson' auto_whitelist_state.json)" '["8104","9000"]'
+  check "the warning names both" file_has_text "$CASE_DIR/teardown.out" "(TCP gist.githubusercontent.com:443, TCP a.example.com:443)"
+
+  # A file that another step of the job replaced between the two steps is
+  # not read either: the runs still come from the config.
+  new_case teardown_reads_recent_runs_from_the_config_replaced
+  one_eligible 30 0
+  seed_state '.recent_runs = [{iteration: 30, run_id: "8104", outside: 1, added: 1, removed: 0, names: ["TCP a.example.com:443"]}]'
+  run_step setup
+  check "replaced: setup succeeds" eq "$?" 0
+  printf '%s\n' '[{"iteration":29,"run_id":"7777","outside":1,"added":1,"removed":0,"names":["TCP planted.example.com:443"]}]' \
+    > "$(wd)/auto_whitelist_recent_runs.json"
+  gist_exception
+  run_step teardown
+  check "replaced: teardown succeeds" eq "$?" 0
+  check "replaced: the state carries the config's runs" eq "$(jqf '[.recent_runs[].run_id] | tojson' auto_whitelist_state.json)" '["8104","9000"]'
+  check "replaced: the planted name is not shown" file_lacks "$CASE_DIR/teardown.out" "planted.example.com"
+  finish_case teardown_reads_recent_runs_from_the_config
 }
 
 scenario_selects_only_trusted_artifact() {
@@ -1245,6 +2064,7 @@ d="$STUB_DIR"
 if [[ "$1" == "augment-custom-whitelists-from-file" && -f "$d/augment_answer.json" ]]; then
   echo "posture $*" >> "$d/calls.log"
   echo called >> "$d/augment_called"
+  if [[ -f "$d/augment_stderr" ]]; then cat "$d/augment_stderr" >&2; fi
   cat "$d/augment_answer.json"
   exit 0
 fi
@@ -1470,6 +2290,1821 @@ scenario_attack_pattern_gate_reads_before_the_full_reads() {
   finish_case attack_pattern_gate_reads_before_the_full_reads
 }
 
+# step_body NAME: the script of the step NAME's `run: |` block, as the runner
+# gets it (without its indentation).
+step_body() {
+  step_block "$1" | awk '
+    body && /[^[:space:]]/ && !/^        / { exit }
+    body { sub(/^        /, ""); print }
+    /^      run: \|$/ { body = 1 }
+  '
+}
+
+# sessions_gate BINARY WHITELIST BLACKLIST ANOMALOUS [SETUP_TIME]: run the
+# action's step "Dump sessions log if requested" (extracted to
+# sessions_gate.sh) with these exit_on_* inputs, against a posture stub
+# (BINARY: posture_since, whose get-sessions --help lists --since, or
+# posture_no_since, whose help does not) and with EDAMAME_POSTURE_SETUP_TIME
+# set to SETUP_TIME when one is given. The command lines the stub ran
+# (--help excepted) go to sessions_calls.log, the exit status to SESSIONS_RC.
+sessions_gate() {
+  : > "$CASE_DIR/sessions_calls.log"
+  env HOME="$CASE_DIR/home" RUNNER_TEMP="$CASE_DIR/runner_temp" GITHUB_ACTION_PATH="$ROOT" \
+    SESSIONS_CALLS="$CASE_DIR/sessions_calls.log" \
+    EDAMAME_POSTURE_CMD="$CASE_DIR/sessions_bin/$1" \
+    EXIT_ON_WHITELIST_EXCEPTIONS="$2" EXIT_ON_BLACKLISTED_SESSIONS="$3" \
+    EXIT_ON_ANOMALOUS_SESSIONS="$4" ${5:+EDAMAME_POSTURE_SETUP_TIME="$5"} \
+    bash "$CASE_DIR/sessions_gate.sh" > "$CASE_DIR/sessions_gate.out" 2>&1
+  SESSIONS_RC=$?
+}
+sessions_calls() { tr -d '\r' < "$CASE_DIR/sessions_calls.log"; }
+# The action's log filter (scripts/log_filter.sh) leaves no line the runner
+# acts on and changes nothing else: "##[" becomes "## [", a "::" that only
+# whitespace precedes (at a line start or after a carriage return) becomes
+# ": :", a NUL byte becomes "?", and every other byte is copied, CR LF line
+# ends included; a last line without a new line gains one. It exits 0
+# whatever it reads.
+scenario_log_filter_neutralizes_commands_only() {
+  begin log_filter_neutralizes_commands_only
+  local in="$CASE_DIR/filter.in" out="$CASE_DIR/filter.out" want="$CASE_DIR/filter.want"
+  printf '%s\n' "2026-12-10T10:00:00Z INFO edamame_core::capture: session to x.example.com" \
+    "::error::forged" "   ::warning::forged" $'\t::add-mask::secret' "a ##[error]b" "###[group]c" \
+    $'cr\r::error::d' $'\xc2\xa0::error::nbsp' $'crlf line\r' ":::three" "keeps ::error:: in a line" "" > "$in"
+  printf '%s\n' "2026-12-10T10:00:00Z INFO edamame_core::capture: session to x.example.com" \
+    ": :error::forged" "   : :warning::forged" $'\t: :add-mask::secret' "a ## [error]b" "### [group]c" \
+    $'cr\r: :error::d' $'\xc2\xa0: :error::nbsp' $'crlf line\r' ": ::three" "keeps ::error:: in a line" "" > "$want"
+  # A NUL byte is "?": an awk that stopped matching at the NUL but printed
+  # the whole line would let the "##[" after it through.
+  printf 'nul\000##[error]after\n\000::error::nul-start\n' >> "$in"
+  printf 'nul?## [error]after\n?::error::nul-start\n' >> "$want"
+  bash "$ROOT/scripts/log_filter.sh" < "$in" > "$out"
+  check "the filter exits 0" eq "$?" 0
+  check "the output is the input with the commands neutralized" cmp -s "$out" "$want"
+  check "no line the runner would act on" eq "$(forged_commands "$out")" 0
+  printf 'no new line at the end' | bash "$ROOT/scripts/log_filter.sh" > "$out"
+  printf 'no new line at the end\n' > "$want"
+  check "a last line without a new line is kept, and gains one" cmp -s "$out" "$want"
+  : | bash "$ROOT/scripts/log_filter.sh" > "$out"
+  check "nothing in, nothing out" eq "$(wc -c < "$out" | tr -d ' ')" 0
+
+  # An image without an awk: the step fails and its log says what is missing.
+  local shell
+  shell="$(command -v bash)"
+  mkdir -p "$CASE_DIR/no_awk"
+  (set -o pipefail; echo "::error::forged" | PATH="$CASE_DIR/no_awk" "$shell" "$ROOT/scripts/log_filter.sh") > "$out" 2> "$CASE_DIR/no_awk.err"
+  check "no awk: it exits 127" eq "$?" 127
+  check "no awk: nothing on the standard output" eq "$(wc -c < "$out" | tr -d ' ')" 0
+  check "no awk: one error line that names it" eq \
+    "$(grep -c "^::error::.*through 'awk'.*Install 'awk' in the job's image" "$CASE_DIR/no_awk.err")/$(grep -c . "$CASE_DIR/no_awk.err")" 1/1
+  finish_case log_filter_neutralizes_commands_only
+}
+
+# Under mawk (Debian's and Ubuntu's awk, which holds what it reads) the filter
+# runs perl instead: the same bytes come out. A stub awk says it is mawk, or
+# that it is not, and is this machine's awk otherwise; the input mixes what
+# the filter looks for, and has a line longer than an awk's buffer. Without a
+# perl the awk program filters.
+scenario_log_filter_writes_the_same_under_mawk() {
+  begin log_filter_writes_the_same_under_mawk
+  local in="$CASE_DIR/mixed.in" kind i awk_path perl_path long
+  local tokens=('##[' '::' ':' ' ' '\r' '\t' '\000' '\302\240' 'a' '#' '[' '\n' '::error::')
+  awk_path=$(type -P awk)
+  perl_path=$(type -P perl || true)
+  for ((i = 0; i < 4000; i++)); do
+    # shellcheck disable=SC2059  # the tokens are formats: they name bytes
+    printf "${tokens[(i * i + i * 7 + i / 13) % ${#tokens[@]}]}"
+  done > "$in"
+  printf -v long '%09000d' 0
+  printf '\n%s##[error]%s\n::last line' "$long" "$long" >> "$in"
+  for kind in mawk other; do
+    mkdir -p "$CASE_DIR/as_$kind"
+    printf '%s\n' '#!/usr/bin/env bash' "if [[ \"\${1:-}\" == -W ]]; then echo '$kind 1.3.4'; exit 0; fi" \
+      "exec '$awk_path' \"\$@\"" > "$CASE_DIR/as_$kind/awk"
+    if [[ -n "$perl_path" ]]; then
+      printf '%s\n' '#!/usr/bin/env bash' "echo ran >> '$CASE_DIR/$kind.perl'" "exec '$perl_path' \"\$@\"" > "$CASE_DIR/as_$kind/perl"
+      chmod +x "$CASE_DIR/as_$kind/perl"
+    fi
+    chmod +x "$CASE_DIR/as_$kind/awk"
+    PATH="$CASE_DIR/as_$kind:$PATH" bash "$ROOT/scripts/log_filter.sh" < "$in" > "$CASE_DIR/$kind.out"
+    check "$kind: the filter exits 0" eq "$?" 0
+    check "$kind: no line the runner would act on" eq "$(forged_commands "$CASE_DIR/$kind.out")" 0
+  done
+  check "the input has lines the runner would act on" between "$(forged_commands "$in")" 100 4000
+  check "the same bytes come out" cmp -s "$CASE_DIR/mawk.out" "$CASE_DIR/other.out"
+  check "the long line is whole" eq "$(grep -a -c "^${long}## \[error\]${long}\$" "$CASE_DIR/mawk.out")" 1
+  check "perl only in place of mawk" no_file "$CASE_DIR/other.perl"
+  if [[ -n "$perl_path" ]]; then
+    # Once on the sample, once on the input.
+    check "perl in place of mawk" eq "$(grep -c ran "$CASE_DIR/mawk.perl")" 2
+  fi
+  finish_case log_filter_writes_the_same_under_mawk
+}
+
+# The filter writes each line as soon as it reads it, through a pipe as in
+# the steps: a command that prints a line and then waits (a wait that times
+# out, a step that is cancelled) has its line in the job log while it waits.
+# The reader looks for the line for 10 seconds at most and only then lets
+# the producer go on; the producer waits for that (two minutes at most, so
+# it ends if the reader does not), so a line held until the input ends
+# cannot arrive while the reader looks.
+scenario_log_filter_writes_each_line_at_once() {
+  begin log_filter_writes_each_line_at_once
+  local out="$CASE_DIR/stream.out" seen="$CASE_DIR/stream.seen" arrived i n pid how path
+  # Once with this machine's awk, once as under mawk where there is a perl.
+  mkdir -p "$CASE_DIR/as_mawk"
+  printf '%s\n' '#!/usr/bin/env bash' "if [[ \"\${1:-}\" == -W ]]; then echo 'mawk 1.3.4'; exit 0; fi" \
+    "exec '$(type -P awk)' \"\$@\"" > "$CASE_DIR/as_mawk/awk"
+  chmod +x "$CASE_DIR/as_mawk/awk"
+  for how in awk mawk; do
+    path="$PATH"
+    if [[ "$how" == mawk ]]; then
+      type -P perl >/dev/null || continue
+      path="$CASE_DIR/as_mawk:$PATH"
+    fi
+    arrived=no; i=0
+    rm -f "$seen"
+    : > "$out"
+    {
+      printf 'first ##[error]x\n'
+      n=0
+      while [[ ! -e "$seen" && $n -lt 1200 ]]; do sleep 0.1; n=$((n + 1)); done
+      printf 'second\n'
+    } | PATH="$path" bash "$ROOT/scripts/log_filter.sh" | cat > "$out" &
+    pid=$!
+    while [[ $i -lt 100 ]]; do
+      if grep -qxF 'first ## [error]x' "$out"; then arrived=yes; break; fi
+      sleep 0.1
+      i=$((i + 1))
+    done
+    : > "$seen"
+    wait "$pid"
+    check "$how: the first line arrives while its producer waits" eq "$arrived" yes
+    check "$how: then the rest" eq "$(tr '\n' '|' < "$out")" "first ## [error]x|second|"
+  done
+  finish_case log_filter_writes_each_line_at_once
+}
+
+# python_for_the_sanitizer: whether scripts/print_logs.sh finds a Python 3.8 or
+# later (as it looks for one) and prints the daemon's logs through the
+# sanitizer. Without one (the container legs install only bash, git and jq) it
+# names a log and does not print it.
+python_for_the_sanitizer() {
+  local candidate
+  for candidate in python3 python; do
+    if "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The steps of action.yml that print what the posture CLI or the daemon's log
+# files hold pass it through the filter: a session list with a forged name,
+# and a daemon log with a forged line and a fake secret. The session gates keep
+# their exit codes. The daemon's logs go through the sanitizer first, their
+# copies too: the copy is the daemon's file with the secret masked, and the
+# filter changes nothing in it. Without a Python 3 nothing of a log is printed
+# or kept.
+scenario_posture_output_reaches_the_log_through_the_filter() {
+  begin posture_output_reaches_the_log_through_the_filter
+  local bin="$CASE_DIR/sessions_bin" rc s
+  step_body "Dump sessions log if requested" > "$CASE_DIR/sessions_gate.sh"
+  mkdir -p "$bin"
+  cat > "$bin/posture_forged" <<'STUB'
+#!/usr/bin/env bash
+if [[ " $* " == *" --help "* ]]; then exit 0; fi
+printf '%s\n' "$*" >> "$SESSIONS_CALLS"
+printf '%s\n' "TCP 10.1.0.4:50123 -> x.example.com##[error]forged:443 (python3)" \
+  "TCP 10.1.0.4:50124 -> y.example.com" "::warning::forged-session:443 (curl)"
+printf '%s\n' "##[add-mask]stderr" "  ::error::stderr" >&2
+exit "${FORGED_RC:-0}"
+STUB
+  chmod +x "$bin/posture_forged"
+  for rc in 0 1 2; do
+    FORGED_RC=$rc sessions_gate posture_forged false true false
+    check "sessions, exit $rc: the step exits $rc" eq "$SESSIONS_RC" "$rc"
+    check "sessions, exit $rc: no line the runner would act on" eq "$(forged_commands "$CASE_DIR/sessions_gate.out")" 0
+    check "sessions, exit $rc: the lines are shown, neutralized" eq "$(grep -cxF \
+      -e "TCP 10.1.0.4:50123 -> x.example.com## [error]forged:443 (python3)" -e ": :warning::forged-session:443 (curl)" \
+      -e "## [add-mask]stderr" -e "  : :error::stderr" "$CASE_DIR/sessions_gate.out")" 4
+  done
+
+  local logs="$CASE_DIR/posture_bin" dest="$CASE_DIR/runner_temp/edamame-daemon-logs"
+  mkdir -p "$logs"
+  printf '%s\r\n' "2026-12-10 INFO session to ##[error]x.example.com" "::error::forged-log-line" \
+    "2026-12-10 DEBUG header Authorization: Bearer S3CRET-FAKE" \
+    "2026-12-10 INFO done" > "$logs/edamame_posture_4242.2026-12-10"
+  sed 's/S3CRET-FAKE/[REDACTED]/' "$logs/edamame_posture_4242.2026-12-10" > "$CASE_DIR/log.want"
+  step_body "Collect EDAMAME daemon logs if requested" > "$CASE_DIR/collect_logs.sh"
+  env HOME="$CASE_DIR/home" RUNNER_TEMP="$CASE_DIR/runner_temp" RUNNER_OS=Windows GITHUB_ENV="$CASE_DIR/github_env" \
+    EDAMAME_BINARY_PATH="$logs/edamame_posture.exe" GITHUB_ACTION_PATH="$ROOT" \
+    bash "$CASE_DIR/collect_logs.sh" > "$CASE_DIR/collect_logs.out" 2>&1
+  check "logs: the step succeeds" eq "$?" 0
+  check "logs: no forged line the runner would act on" eq "$(forged_shown "$CASE_DIR/collect_logs.out")" 0
+  check "logs: the secret is not shown" file_lacks "$CASE_DIR/collect_logs.out" S3CRET-FAKE
+  if python_for_the_sanitizer; then
+    check "logs: the lines are shown, neutralized and masked" eq "$(grep -cxF -e $'2026-12-10 INFO session to ## [error]x.example.com\r' \
+      -e $': :error::forged-log-line\r' -e $'2026-12-10 DEBUG header Authorization: Bearer [REDACTED]\r' \
+      -e $'2026-12-10 INFO done\r' "$CASE_DIR/collect_logs.out")" 4
+    check "logs: the copy is the daemon's file, masked and not filtered" cmp -s "$dest/edamame_posture_4242.2026-12-10" "$CASE_DIR/log.want"
+  else
+    check "logs, no Python 3: the step says the copies are not kept" file_has_text "$CASE_DIR/collect_logs.out" \
+      "::warning::the daemon logs could not be sanitized; they are not kept for upload"
+    check "logs, no Python 3: nothing of the log is shown" file_lacks "$CASE_DIR/collect_logs.out" "2026-12-10 INFO"
+    check "logs, no Python 3: no copy is kept" no_file "$dest/edamame_posture_4242.2026-12-10"
+  fi
+
+  # Every step that dumps the daemon's log files, or prints a posture
+  # command's output named here, goes through the filter.
+  for s in "Inspect edamame_posture service (if present)" "Wait for EDAMAME Posture connection" \
+    "Start EDAMAME Posture in disconnected mode if requested" "Start attack pattern detector if requested" \
+    "Wait for API access to be granted if requested" "Wait for https access to the repo be granted if requested" \
+    "Dump attack pattern findings if requested" "Augment existing custom whitelists if requested" \
+    "Checkout the repo through the git CLI if requested" "Create custom whitelists from network sessions if requested" \
+    "Dump sessions log if requested" "Check file integrity monitoring events" "Collect EDAMAME daemon logs if requested"; do
+    check "$s: uses the filter" between "$(step_block "$s" | grep -cF "bash \"\$GITHUB_ACTION_PATH/scripts/log_filter.sh\"")" 1 9
+  done
+  check "every step that dumps a daemon log file uses the filter" eq "$(awk '
+    { line = $0; sub(/\r$/, "", line) }
+    line ~ /^    - name: / { if (dumps && !filtered) n++; dumps = 0; filtered = 0 }
+    line ~ /-exec (sudo )?(cat|tail)/ { dumps = 1 }
+    index(line, "scripts/print_logs.sh\"") && !index(line, "--sanitize") { dumps = 1 }
+    index(line, "scripts/log_filter.sh") { filtered = 1 }
+    END { if (dumps && !filtered) n++; print n + 0 }' "$ROOT/action.yml")" 0
+  check "no step dumps a daemon log file around the sanitizer" eq "$(grep -cE -- '-exec (sudo )?(cat|tail) ' "$ROOT/action.yml")" 0
+  check "the service status, which ends with log lines, goes through the sanitizer" eq "$(
+    step_block "Inspect edamame_posture service (if present)" \
+      | grep -cF "bash \"\$GITHUB_ACTION_PATH/scripts/print_logs.sh\" --stdin 2>&1 | bash \"\$GITHUB_ACTION_PATH/scripts/log_filter.sh\"")" 1
+  finish_case posture_output_reaches_the_log_through_the_filter
+}
+
+# The steps read the action's inputs and the results of its earlier steps from
+# their env (INPUTS_*, STEPS_*, IN_*), and no script takes a ${{ }}
+# expression. A name a step's script reads and its env does not set is empty
+# there: a gate behind it would not run, and nothing would say so.
+scenario_steps_declare_the_inputs_they_read() {
+  begin steps_declare_the_inputs_they_read
+  check "every input a script reads is in its step's env" eq "$(awk '
+    function report(    v) {
+      for (v in reads) if (!(v in sets)) printf "%s: %s; ", step, v
+      split("", reads); split("", sets)
+    }
+    { line = $0; sub(/\r$/, "", line) }
+    line ~ /^    - name: / { report(); step = line; sub(/^    - name: /, "", step); part = "" }
+    line ~ /^      [a-z-]+:/ { part = line; sub(/^      /, "", part); sub(/:.*/, "", part); next }
+    part == "env" && line ~ /^        [A-Z][A-Z0-9_]*:/ { v = line; sub(/^        /, "", v); sub(/:.*/, "", v); sets[v] = 1 }
+    part == "run" {
+      while (match(line, /\$\{?(INPUTS|STEPS|IN)_[A-Z0-9_]+/)) {
+        v = substr(line, RSTART, RLENGTH); gsub(/[${]/, "", v); reads[v] = 1
+        line = substr(line, RSTART + RLENGTH)
+      }
+    }
+    END { report() }' "$ROOT/action.yml")" ""
+  check "no script takes an expression" eq "$(awk '
+    { line = $0; sub(/\r$/, "", line) }
+    line ~ /^      [a-z-]+:/ { inrun = (line ~ /^      run:/) }
+    line ~ /^    - / { inrun = 0 }
+    inrun && index(line, "${{") { n++ }
+    END { print n + 0 }' "$ROOT/action.yml")" 0
+  finish_case steps_declare_the_inputs_they_read
+}
+
+# The install step reads the state file the installer wrote, under every bash
+# a runner may start it with: a Windows path keeps its separators, and none of
+# the values falls back to its default (the bash 3.2 of macOS reads nothing
+# from `source <(...)`, and a binary that was already there read as a fresh
+# install, which auto_remediate then remediates).
+scenario_install_state_is_read_by_every_bash() {
+  begin install_state_is_read_by_every_bash
+  local shell path want
+  step_body "Install or Update EDAMAME Posture" \
+    | awk '/^echo "=== Installer State ==="$/ { on = 1 } on { print }' > "$CASE_DIR/read_state.sh"
+  check "the step ends with the read" between "$(grep -c . "$CASE_DIR/read_state.sh")" 6 40
+  for shell in bash /bin/bash; do
+    [[ -x "$(type -P "$shell")" ]] || continue
+    for path in 'C:\ProgramData\chocolatey/bin/edamame_posture.exe' /usr/local/bin/edamame_posture; do
+      printf '%s\n' "binary_path=$path" "install_method=chocolatey" "installed_via_package_manager=true" \
+        "binary_already_present=true" "platform=any" > "$CASE_DIR/state"
+      : > "$CASE_DIR/github_output"
+      env STATE_FILE="$CASE_DIR/state" GITHUB_OUTPUT="$CASE_DIR/github_output" \
+        "$shell" --noprofile --norc -eo pipefail -u "$CASE_DIR/read_state.sh" > "$CASE_DIR/read_state.out" 2>&1
+      check "$shell, $path: the read succeeds" eq "$?" 0
+      want="binary_already_present=true|installed_via_package_manager=true|install_method=chocolatey|binary_path=${path//\\//}|"
+      check "$shell, $path: every value is read" eq "$(tr '\n' '|' < "$CASE_DIR/github_output")" "$want"
+    done
+  done
+  finish_case install_state_is_read_by_every_bash
+}
+
+# forged_shown FILE: how many lines of FILE the runner would act on (read as
+# forged_commands reads them) hold "forged", the mark of the text the stubs
+# below print as others would choose it. The steps' own annotations
+# (::error::, ::warning title=) are not counted.
+forged_shown() {
+  LC_ALL=C awk '
+    { n = split($0, piece, "\r")
+      for (i = 1; i <= n; i++) {
+        p = piece[i]
+        if (!index(p, "forged")) continue
+        if (index(p, "##[")) { bad++; continue }
+        sub(/^[^!-~]+/, "", p)
+        if (p ~ /^::/) bad++
+      } }
+    END { print bad + 0 }' "$1"
+}
+
+# replace_text FROM TO: standard input with every FROM replaced by TO, both
+# taken as text.
+replace_text() {
+  LC_ALL=C awk -v from="$1" -v to="$2" '
+    { line = $0; out = ""
+      while ((k = index(line, from)) > 0) { out = out substr(line, 1, k - 1) to; line = substr(line, k + length(from)) }
+      print out line }'
+}
+
+# The findings step and the connection wait run as the runner runs them,
+# their inputs in env, against posture stubs that print "##[" and a
+# leading "::" (marked "forged") on both outputs. The job log shows that text
+# neutralized; the files the gate reads keep what the CLI printed (the
+# findings with its error output, the status without it); the step exits
+# with the gate's code. The wait reads the daemon's log files from the home
+# (the package log directory is replaced by one that does not exist).
+scenario_findings_and_wait_steps_filter_only_the_log() {
+  begin findings_and_wait_steps_filter_only_the_log
+  local bin="$CASE_DIR/posture_stubs" temp="$CASE_DIR/runner_temp" home="$CASE_DIR/home" rc
+  mkdir -p "$bin" "$temp" "$home"
+  step_body "Dump attack pattern findings if requested" > "$CASE_DIR/findings_step.sh"
+  check "findings: no expression is left" eq "$(grep -cF "\${{" "$CASE_DIR/findings_step.sh")" 0
+  cat > "$bin/posture_findings" <<'STUB'
+#!/usr/bin/env bash
+if [[ " $* " == *" --help "* ]]; then exit 0; fi
+case "$1" in
+  attack-pattern-findings)
+    printf '%s\n' "HIGH credential_harvest destination x.example.com##[error]forged-finding" \
+      "::warning::forged-finding-line" '{"findings": [], "timestamp": null}'
+    printf '%s\n' "##[add-mask]forged-findings-stderr" >&2 ;;
+  attack-pattern-status)
+    if [[ " $* " == *" --fail-on-findings "* ]]; then
+      printf '%s\n' "Active alertable findings: 1 ##[error]forged-gate" "::error::forged-gate-line"
+      printf '%s\n' "  ::notice::forged-gate-stderr" >&2
+      exit "${GATE_RC:-0}"
+    fi
+    printf '%s\n' '{"active_findings": 1}' "::error::forged-status-line"
+    printf '%s\n' "##[warning]forged-status-stderr" >&2 ;;
+esac
+exit 0
+STUB
+  chmod +x "$bin/posture_findings"
+  printf '%s\n' "HIGH credential_harvest destination x.example.com##[error]forged-finding" \
+    "::warning::forged-finding-line" '{"findings": [], "timestamp": null}' \
+    "##[add-mask]forged-findings-stderr" > "$CASE_DIR/findings.want"
+  printf '%s\n' '{"active_findings": 1}' "::error::forged-status-line" > "$CASE_DIR/status.want"
+  # Gate 0 and 2 end the step at once; gate 1 goes on to tell this job's
+  # findings from older ones, finds none listed and fails (exit 1).
+  for rc in 0 1 2; do
+    : > "$temp/edamame_vulnerability_findings.json"
+    : > "$temp/edamame_vulnerability_status.json"
+    env HOME="$home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$ROOT" GATE_RC="$rc" \
+      INPUTS_EXIT_ON_ATTACK_PATTERN_FINDINGS=true EDAMAME_POSTURE_CMD="$bin/posture_findings" \
+      bash "$CASE_DIR/findings_step.sh" > "$CASE_DIR/findings_step.out" 2>&1
+    check "findings, gate $rc: the step exits $rc" eq "$?" "$rc"
+    check "findings, gate $rc: no forged line the runner would act on" eq "$(forged_shown "$CASE_DIR/findings_step.out")" 0
+    check "findings, gate $rc: the lines are shown, neutralized" eq "$(grep -cxF \
+      -e "HIGH credential_harvest destination x.example.com## [error]forged-finding" -e ": :warning::forged-finding-line" \
+      -e "## [add-mask]forged-findings-stderr" -e ": :error::forged-status-line" -e "## [warning]forged-status-stderr" \
+      -e "Active alertable findings: 1 ## [error]forged-gate" -e ": :error::forged-gate-line" \
+      -e "  : :notice::forged-gate-stderr" "$CASE_DIR/findings_step.out")" 8
+    check "findings, gate $rc: the findings file is what the CLI printed" \
+      cmp -s "$temp/edamame_vulnerability_findings.json" "$CASE_DIR/findings.want"
+    check "findings, gate $rc: the status file is the CLI's standard output" \
+      cmp -s "$temp/edamame_vulnerability_status.json" "$CASE_DIR/status.want"
+  done
+
+  step_body "Wait for EDAMAME Posture connection" \
+    | replace_text '/var/log/edamame' "$CASE_DIR/no_package_log_dir" > "$CASE_DIR/wait_step.sh"
+  check "wait: no expression is left" eq "$(grep -cF "\${{" "$CASE_DIR/wait_step.sh")" 0
+  check "wait: the package log directory is replaced" eq "$(grep -cF '/var/log/edamame' "$CASE_DIR/wait_step.sh")" 0
+  cat > "$bin/posture_wait" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == "wait-for-connection" ]]; then
+  printf '%s\n' "Connecting to ##[error]forged-wait.example.com" "::error::forged-wait-line"
+  exit 3
+fi
+exit 0
+STUB
+  chmod +x "$bin/posture_wait"
+  printf '%s\n' "2026-12-10 INFO session to ##[error]forged-daemon.example.com" "::add-mask::forged-daemon-line" \
+    "2026-12-10 DEBUG header Authorization: Bearer S3CRET-FAKE" > "$home/edamame_posture.2026-12-10"
+  env HOME="$home" RUNNER_TEMP="$temp" RUNNER_OS=Linux GITHUB_ACTION_PATH="$ROOT" EDAMAME_PIN_INPUT=123456 \
+    INPUTS_EDAMAME_USER=user INPUTS_EDAMAME_DOMAIN=example.com EDAMAME_POSTURE_CMD="$bin/posture_wait" \
+    bash "$CASE_DIR/wait_step.sh" > "$CASE_DIR/wait_step.out" 2>&1
+  check "wait: the step fails" eq "$?" 1
+  check "wait: no forged line the runner would act on" eq "$(forged_shown "$CASE_DIR/wait_step.out")" 0
+  check "wait: the CLI's lines are shown, neutralized" eq "$(grep -cxF \
+    -e "Connecting to ## [error]forged-wait.example.com" -e ": :error::forged-wait-line" "$CASE_DIR/wait_step.out")" 2
+  check "wait: the secret is not shown" file_lacks "$CASE_DIR/wait_step.out" S3CRET-FAKE
+  if python_for_the_sanitizer; then
+    check "wait: the daemon's log is shown, neutralized and masked" eq "$(grep -cxF \
+      -e "2026-12-10 INFO session to ## [error]forged-daemon.example.com" -e ": :add-mask::forged-daemon-line" \
+      -e "2026-12-10 DEBUG header Authorization: Bearer [REDACTED]" "$CASE_DIR/wait_step.out")" 3
+  else
+    check "wait, no Python 3: the daemon's log is named, not shown" eq "$(grep -cE \
+      '^\([0-9]+ bytes; no Python 3 interpreter to sanitize it: not printed\)$|2026-12-10 INFO' "$CASE_DIR/wait_step.out")" 1
+  fi
+  check "wait: the CLI's log file keeps what it printed" eq "$(grep -c forged "$temp/edamame_wait_for_connection.log")" 2
+  finish_case findings_and_wait_steps_filter_only_the_log
+}
+
+# loud_stub: write the posture stub loud_step runs. It records each call in
+# loud_calls.log.
+loud_stub() {
+  cat > "$CASE_DIR/bin/posture_loud" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_DIR/loud_calls.log"
+if [[ "$1" == "$LOUD_COMMAND" ]]; then
+  printf '%s\n' "##[warning]forged on the error output" >&2
+  printf '%s\n' "2026-12-22T10:00:00Z INFO session to ##[error]forged.example.com" "::error::forged by a name"
+  exit "$LOUD_RC"
+fi
+case "$1" in
+  get-whitelist-name) echo "${LOUD_ACTIVE:-}" ;;
+  request-signature) echo "Signature: 0123abcd" ;;
+  status) exit 1 ;;
+esac
+exit 0
+STUB
+  chmod +x "$CASE_DIR/bin/posture_loud"
+}
+
+# loud_step STEP COMMAND RC WANT SHOWN [VAR=value...]: run the action's step
+# STEP as the runner runs it, against a posture stub whose COMMAND prints what
+# the CLI prints when the daemon answers it with an error (a line of its own
+# on its error output, then the daemon's last log lines on its standard
+# output) and exits RC. The step must exit WANT, leave no line the runner
+# would act on, and show SHOWN of the three lines, neutralized.
+loud_step() {
+  local step="$1" command="$2" rc="$3" want="$4" shown="$5" what out="$CASE_DIR/loud_step.out"
+  shift 5
+  what="$step, $command exits $rc"
+  : > "$STUB_DIR/loud_calls.log"
+  step_body "$step" | replace_text '/tmp/' "$CASE_DIR/" > "$CASE_DIR/loud_step.sh"
+  check "$what: the step has a body" between "$(grep -c . "$CASE_DIR/loud_step.sh")" 2 400
+  env HOME="$CASE_DIR/home" RUNNER_TEMP="$CASE_DIR/runner_temp" RUNNER_OS=macOS GITHUB_ACTION_PATH="$ROOT" \
+    GITHUB_OUTPUT="$CASE_DIR/github_output" STUB_DIR="$STUB_DIR" PATH="$CASE_DIR/bin:$PATH" \
+    EDAMAME_POSTURE_CMD="$CASE_DIR/bin/posture_loud" LOUD_COMMAND="$command" LOUD_RC="$rc" ${1+"$@"} \
+    bash --noprofile --norc -eo pipefail "$CASE_DIR/loud_step.sh" > "$out" 2>&1
+  check "$what: the step exits $want" eq "$?" "$want"
+  check "$what: no forged line the runner would act on" eq "$(forged_shown "$out")" 0
+  check "$what: the lines are shown, neutralized" eq "$(loud_lines "$out")" "$shown"
+}
+loud_lines() {
+  grep -cxF -e "2026-12-22T10:00:00Z INFO session to ## [error]forged.example.com" -e ": :error::forged by a name" \
+    -e "## [warning]forged on the error output" "$1"
+}
+
+# Every step that runs a posture command shows what it prints through the
+# filter, its error output too, and exits as it did: with the CLI's code
+# where the command is the gate, or with the step's own.
+scenario_every_posture_command_reaches_the_log_through_the_filter() {
+  begin every_posture_command_reaches_the_log_through_the_filter
+  local rc policy custom="$CASE_DIR/custom.json" created="$CASE_DIR/created.json" tool
+  whitelist_json api.github.com > "$custom"
+  record_sleeps
+  loud_stub
+  # The step that stops the daemon may kill processes by name: never here.
+  for tool in sudo pkill taskkill systemctl; do
+    printf '%s\n' '#!/usr/bin/env bash' "echo \"$tool \$*\" >> \"\$STUB_DIR/killed.log\"" > "$CASE_DIR/bin/$tool"
+  done
+  chmod +x "$CASE_DIR/bin"/*
+
+  for rc in 0 1 2; do
+    loud_step "Show initial posture" score "$rc" "$rc" 3
+    loud_step "Check local policy compliance" check-policy "$rc" "$rc" 3 INPUTS_EDAMAME_MINIMUM_SCORE=2.0
+    loud_step "Check domain policy compliance" check-policy-for-domain "$rc" "$rc" 3 \
+      INPUTS_EDAMAME_DOMAIN=example.com INPUTS_EDAMAME_POLICY=policy
+  done
+  for rc in 0 2; do
+    loud_step "Get device info and verify eBPF support" get-device-info "$rc" 0 3 INPUTS_VERIFY_EBPF=false
+    policy="Auto remediate/harden posture issues if requested and if we are not running in a self-hosted runner (the binary is already present)"
+    loud_step "$policy" remediate "$rc" "$rc" 3 INPUTS_AUTO_REMEDIATE=true STEPS_INSTALL_POSTURE_OUTPUTS_BINARY_ALREADY_PRESENT=false
+    loud_step "$policy" remediate "$rc" "$rc" 3 INPUTS_AUTO_REMEDIATE=true STEPS_INSTALL_POSTURE_OUTPUTS_BINARY_ALREADY_PRESENT=false \
+      INPUTS_SKIP_REMEDIATIONS="automatic login"
+    loud_step "Report email" request-report "$rc" "$rc" 3 INPUTS_REPORT_EMAIL=user@example.com
+    loud_step "Start EDAMAME Posture in disconnected mode if requested" background-start-disconnected "$rc" "$rc" 3 \
+      INPUTS_DISCONNECTED_MODE=true
+    loud_step "Start attack pattern detector if requested" vulnerability-start "$rc" "$rc" 3 \
+      INPUTS_ATTACK_PATTERN_DETECTION_INTERVAL=60 INPUTS_ADJUDICATION_MODE=llm
+    loud_step "Start attack pattern detector if requested" vulnerability-adjudication-mode "$rc" "$rc" 3 \
+      INPUTS_ATTACK_PATTERN_DETECTION_INTERVAL=60 INPUTS_ADJUDICATION_MODE=deterministic
+    loud_step "Apply this job's whitelist" set-whitelist "$rc" $((rc > 0)) 3 REQUESTED_WHITELIST=github_ubuntu \
+      AUTO_WHITELIST=false SET_CUSTOM_WHITELISTS=false CUSTOM_WHITELISTS_PATH="" CREATE_CUSTOM_WHITELISTS=false \
+      CANCEL_ON_VIOLATION=false CHECK_WHITELIST=false
+    loud_step "Apply custom whitelists if provided" set-custom-whitelists-from-file "$rc" "$rc" 3 \
+      LOUD_ACTIVE=custom_whitelist CUSTOM_WHITELISTS_PATH="$custom" REQUESTED_WHITELIST=""
+    loud_step "Create custom whitelists from network sessions if requested" create-custom-whitelists "$rc" "$rc" 3 \
+      INPUTS_CREATE_CUSTOM_WHITELISTS=true INPUTS_CUSTOM_WHITELISTS_PATH=""
+    # The command's code is logged; the step goes on to check that the daemon stopped.
+    loud_step "Stop EDAMAME Posture process if requested" stop "$rc" 0 3 INPUTS_STOP=true
+  done
+  # The command's standard output is read by the step, or is the file the job
+  # asked for: the job log has its error output only. (No signature in it: the
+  # step exits with the 1 of the search for one.)
+  loud_step "Report email" request-signature 2 1 1 INPUTS_REPORT_EMAIL=user@example.com
+  loud_step "Augment existing custom whitelists if requested" augment-custom-whitelists 2 2 1 \
+    CUSTOM_WHITELISTS_PATH="$CASE_DIR/absent.json"
+  loud_step "Create custom whitelists from network sessions if requested" create-custom-whitelists 2 2 1 \
+    INPUTS_CREATE_CUSTOM_WHITELISTS=true INPUTS_CUSTOM_WHITELISTS_PATH="$created"
+  check "create: the file has what the CLI printed" file_has_text "$created" "session to ##[error]forged.example.com"
+  loud_step "Start EDAMAME Posture in disconnected mode if requested" start-file-monitor 0 0 2 \
+    INPUTS_DISCONNECTED_MODE=true INPUTS_FILE_MONITORING=true
+  loud_step "Start EDAMAME Posture in disconnected mode if requested" start-file-monitor 2 1 3 \
+    INPUTS_DISCONNECTED_MODE=true INPUTS_FILE_MONITORING=true
+  check "no process is killed" no_file "$STUB_DIR/killed.log"
+
+  # The auto-whitelist's setup loads its whitelist with the CLI too.
+  for rc in 0 2; do
+    run_step setup EDAMAME_POSTURE_CMD="$CASE_DIR/bin/posture_loud" LOUD_COMMAND=set-custom-whitelists-from-file \
+      LOUD_RC="$rc" LOUD_ACTIVE=custom_whitelist
+    check "auto-whitelist setup, exit $rc: it exits $((rc > 0))" eq "$?" $((rc > 0))
+    check "auto-whitelist setup, exit $rc: no forged line the runner would act on" eq "$(forged_shown "$CASE_DIR/setup.out")" 0
+    check "auto-whitelist setup, exit $rc: the lines are shown, neutralized" eq "$(loud_lines "$CASE_DIR/setup.out")" 3
+  done
+
+  # And no command is added without it: a line of action.yml that runs the
+  # CLI filters what it prints, sends both outputs elsewhere, or keeps its
+  # standard output (a file, a variable) with its error output sent elsewhere
+  # or kept with it.
+  check "every posture command of action.yml is filtered or not shown" eq "$(awk '
+    { line = $0; sub(/\r$/, "", line); sub(/^[[:space:]]+/, "", line) }
+    line ~ /^#/ || line ~ /^echo / || !(index(line, "$EDAMAME_POSTURE_CMD") || line ~ /\$CREATE_CMD .*[>|]/) { next }
+    line ~ /^EDAMAME_POSTURE_CMD/ || line ~ /CREATE_CMD="\$EDAMAME_POSTURE_CMD/ { next }
+    { calls++ }
+    index(line, "scripts/log_filter.sh") { next }
+    line ~ />[ ]?\/dev\/null 2>&1/ { next }
+    line ~ />[ ]?"\$[A-Za-z_]+" 2>(&1|\/dev\/null)/ { next }
+    line ~ /=\$\(\$EDAMAME_POSTURE_CMD .*2>(&1|\/dev\/null|")/ || line ~ /="\$\(\$EDAMAME_POSTURE_CMD .*2>\/dev\/null/ { next }
+    index(line, "if ! $EDAMAME_POSTURE_CMD get-whitelists 2>/dev/null | sed -n ") == 1 { next }
+    { printf "%d: %s; ", NR, line }
+    END { if (calls < 30) printf "only %d calls read", calls }' "$ROOT/action.yml")" ""
+  finish_case every_posture_command_reaches_the_log_through_the_filter
+}
+
+# The step "Check file integrity monitoring events" ends with the CLI's exit
+# code: with exit_on_file_tampering the CLI is asked for a verdict
+# (--fail-on-suspicious), and its 1 (suspicious events) and 2 (no answer) fail
+# the job. Both outputs reach the job log through the filter.
+scenario_file_events_step_fails_as_the_cli_does() {
+  begin file_events_step_fails_as_the_cli_does
+  local rc step="Check file integrity monitoring events"
+  loud_stub
+  for rc in 0 1 2; do
+    loud_step "$step" get-file-events "$rc" "$rc" 3 INPUTS_EXIT_ON_FILE_TAMPERING=true
+    check "exit_on_file_tampering, exit $rc: the CLI is asked for a verdict" \
+      eq "$(tr -d '\r' < "$STUB_DIR/loud_calls.log")" "get-file-events --fail-on-suspicious"
+    loud_step "$step" get-file-events "$rc" "$rc" 3 INPUTS_EXIT_ON_FILE_TAMPERING=false
+    check "no exit_on_file_tampering, exit $rc: the CLI is asked for the list" \
+      eq "$(tr -d '\r' < "$STUB_DIR/loud_calls.log")" "get-file-events"
+  done
+  finish_case file_events_step_fails_as_the_cli_does
+}
+
+# The step "Dump sessions log if requested" passes --since with the job's
+# setup time to get-sessions only when it passes a --fail-on-* flag, the
+# setup time is known, and the installed edamame_posture lists --since in
+# get-sessions --help (2.3.5 and later). Without a gate flag --since is a
+# usage error (exit 2), which would fail every job that dumps the sessions
+# without a gate, auto-whitelist jobs included.
+scenario_sessions_gate_takes_the_job_scope() {
+  begin sessions_gate_takes_the_job_scope
+  local setup="2026-09-29T10:00:00Z" bin="$CASE_DIR/sessions_bin"
+  step_body "Dump sessions log if requested" > "$CASE_DIR/sessions_gate.sh"
+  check "the step has a body" between "$(grep -c . "$CASE_DIR/sessions_gate.sh")" 20 300
+  mkdir -p "$bin"
+  cat > "$bin/posture_since" <<'STUB'
+#!/usr/bin/env bash
+if [[ " $* " == *" --help "* ]]; then
+  printf '%s\n' "Usage: edamame_posture get-sessions [OPTIONS]" \
+    "      --since <RFC3339>  With a --fail-on-* flag: only sessions active at or after this time"
+  exit 0
+fi
+printf '%s\n' "$*" >> "$SESSIONS_CALLS"
+STUB
+  cat > "$bin/posture_no_since" <<'STUB'
+#!/usr/bin/env bash
+if [[ " $* " == *" --help "* ]]; then
+  printf '%s\n' "Usage: edamame_posture get-sessions [OPTIONS]" "      --fail-on-blacklist"
+  exit 0
+fi
+printf '%s\n' "$*" >> "$SESSIONS_CALLS"
+STUB
+  chmod +x "$bin/posture_since" "$bin/posture_no_since"
+
+  sessions_gate posture_since false true false "$setup"
+  check "a gate flag, a binary with --since: the step succeeds" eq "$SESSIONS_RC" 0
+  check "a gate flag, a binary with --since: --since is passed" \
+    eq "$(sessions_calls)" "get-sessions --fail-on-blacklist --since $setup"
+
+  sessions_gate posture_since true false true "$setup"
+  check "two gate flags: --since is passed once, after them" \
+    eq "$(sessions_calls)" "get-sessions --fail-on-whitelist --fail-on-anomalous --since $setup"
+
+  sessions_gate posture_since false false false "$setup"
+  check "no gate flag: the step succeeds" eq "$SESSIONS_RC" 0
+  check "no gate flag: --since is not passed" eq "$(sessions_calls)" "get-sessions"
+
+  sessions_gate posture_since false true false
+  check "no setup time: --since is not passed" eq "$(sessions_calls)" "get-sessions --fail-on-blacklist"
+
+  sessions_gate posture_no_since false true true "$setup"
+  check "a binary without --since: the step succeeds" eq "$SESSIONS_RC" 0
+  check "a binary without --since: --since is not passed" \
+    eq "$(sessions_calls)" "get-sessions --fail-on-blacklist --fail-on-anomalous"
+  finish_case sessions_gate_takes_the_job_scope
+}
+
+# With exit_on_whitelist_exceptions, the step "Dump sessions log if
+# requested" checks the job's traffic against the whitelist this job set, and
+# only against that one. What the job asked for is in the request file its
+# setup wrote: the whitelist it named or loaded must still be the daemon's,
+# or the step fails; a whitelist that was there before the job does not judge
+# it, one set since does; without a request file the CLI decides. The
+# auto-whitelist has its own verdict. The CLI's exit code is the step's.
+#
+# whitelist_gate ACTIVE [KIND NAME ACTIVE_AT_SETUP]: run the step with ACTIVE
+# as the daemon's whitelist and this request (no KIND: no request file).
+whitelist_gate() {
+  local request="$CASE_DIR/runner_temp/edamame-whitelist-request.json"
+  rm -f "$request"
+  if [[ $# -gt 1 ]]; then
+    jq -n --arg kind "$2" --arg name "$3" --arg at "$4" '{kind: $kind, name: $name, active_at_setup: $at}' > "$request"
+  fi
+  echo "$1" > "$CASE_DIR/daemon_whitelist"
+  sessions_gate posture_gate true false false
+}
+scenario_sessions_gate_checks_the_whitelist_of_the_job() {
+  begin sessions_gate_checks_the_whitelist_of_the_job
+  local bin="$CASE_DIR/sessions_bin" kind rc
+  step_body "Dump sessions log if requested" > "$CASE_DIR/sessions_gate.sh"
+  check "the step has a body" between "$(grep -c . "$CASE_DIR/sessions_gate.sh")" 20 300
+  mkdir -p "$bin"
+  cat > "$bin/posture_gate" <<'STUB'
+#!/usr/bin/env bash
+here="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ "$1" == "get-whitelist-name" ]]; then cat "$here/daemon_whitelist"; exit 0; fi
+printf '%s\n' "$*" >> "$SESSIONS_CALLS"
+if [[ -f "$here/gate_rc" && " $* " == *" --fail-on-whitelist "* ]]; then exit "$(cat "$here/gate_rc")"; fi
+exit 0
+STUB
+  chmod +x "$bin/posture_gate"
+
+  for kind in named custom; do
+    whitelist_gate wanted "$kind" wanted ""
+    check "$kind, still the daemon's: the step succeeds" eq "$SESSIONS_RC" 0
+    check "$kind, still the daemon's: it is checked" eq "$(sessions_calls)" "get-sessions --fail-on-whitelist"
+    whitelist_gate other "$kind" wanted ""
+    check "$kind, another one now: the step fails" eq "$SESSIONS_RC" 1
+    check "$kind, another one now: it names both" file_has_text "$CASE_DIR/sessions_gate.out" \
+      "::error::The daemon now enforces 'other', not this job's 'wanted'"
+    check "$kind, another one now: the session gate is not run" eq "$(sessions_calls)" ""
+    whitelist_gate "" "$kind" wanted ""
+    check "$kind, none now: the step fails" eq "$SESSIONS_RC" 1
+    check "$kind, none now: it says so" file_has_text "$CASE_DIR/sessions_gate.out" \
+      "::error::The daemon now enforces 'no whitelist', not this job's 'wanted'"
+  done
+
+  whitelist_gate earlier none "" earlier
+  check "none asked for, one left by an earlier job: the step succeeds" eq "$SESSIONS_RC" 0
+  check "none asked for, one left by an earlier job: it does not judge this job" eq "$(sessions_calls)" "get-sessions"
+  check "none asked for, one left by an earlier job: the log says so" file_has_text "$CASE_DIR/sessions_gate.out" \
+    "the daemon's 'earlier' was already there when the job set up"
+  whitelist_gate since none "" earlier
+  check "none asked for, one set since: it is checked" eq "$(sessions_calls)" "get-sessions --fail-on-whitelist"
+  whitelist_gate since none "" ""
+  check "none asked for, the first one set since: it is checked" eq "$(sessions_calls)" "get-sessions --fail-on-whitelist"
+  whitelist_gate "" none "" ""
+  check "none asked for, none active: nothing to check" eq "$SESSIONS_RC/$(sessions_calls)" "0/get-sessions"
+  whitelist_gate wanted
+  check "no request file: the CLI decides" eq "$(sessions_calls)" "get-sessions --fail-on-whitelist"
+
+  whitelist_gate "x##[error]forged" none "" "x## [error]forged"
+  check "a name with a command in it: no line the runner would act on" eq "$(forged_shown "$CASE_DIR/sessions_gate.out")" 0
+  check "a name with a command in it: shown neutralized" file_has_text "$CASE_DIR/sessions_gate.out" "the daemon's 'x## [error]forged'"
+
+  for rc in 1 2; do
+    echo "$rc" > "$CASE_DIR/gate_rc"
+    whitelist_gate wanted named wanted ""
+    check "the CLI's gate exits $rc: so does the step" eq "$SESSIONS_RC" "$rc"
+  done
+  whitelist_gate earlier none "" earlier
+  check "none asked for, one left by an earlier job, exceptions in the list: the step succeeds" eq "$SESSIONS_RC" 0
+  AUTO_WHITELIST_ENABLED=true whitelist_gate custom_whitelist auto custom_whitelist ""
+  check "auto-whitelist: its own verdict decides" eq "$SESSIONS_RC/$(sessions_calls)" "0/get-sessions"
+  finish_case sessions_gate_checks_the_whitelist_of_the_job
+}
+
+# apply_whitelist WHITELIST AUTO SET_CUSTOM PATH CREATE [CANCEL [CHECK
+# [ACTIVE]]]: run the action's step "Apply this job's whitelist" (extracted to
+# apply_whitelist.sh) with these inputs (CANCEL: cancel_on_violation, CHECK:
+# check_whitelist, both default false), against the posture stub with no
+# whitelist active (ACTIVE: the whitelist the stub's daemon enforces, as one
+# an earlier job left). Its output goes to apply.out, its exit status to
+# APPLY_RC, the whitelist it records for the teardown to request.json.
+apply_whitelist() {
+  local request="$CASE_DIR/runner_temp/edamame-whitelist-request.json"
+  rm -f "$request" "$STUB_DIR/active" "$CASE_DIR/request.json"
+  if [[ -n "${8:-}" ]]; then echo "$8" > "$STUB_DIR/active"; fi
+  seed_request_file
+  : > "$STUB_DIR/calls.log"
+  env REQUESTED_WHITELIST="$1" AUTO_WHITELIST="$2" SET_CUSTOM_WHITELISTS="$3" \
+    CUSTOM_WHITELISTS_PATH="$4" CREATE_CUSTOM_WHITELISTS="$5" CANCEL_ON_VIOLATION="${6:-false}" \
+    CHECK_WHITELIST="${7:-false}" \
+    RUNNER_TEMP="$CASE_DIR/runner_temp" STUB_DIR="$STUB_DIR" PATH="$CASE_DIR/bin:$PATH" \
+    GITHUB_ACTION_PATH="$ROOT" EDAMAME_POSTURE_CMD="$CASE_DIR/bin/edamame_posture" \
+    bash "$CASE_DIR/apply_whitelist.sh" > "$CASE_DIR/apply.out" 2>&1
+  APPLY_RC=$?
+  cp "$request" "$CASE_DIR/request.json" 2>/dev/null || true
+}
+apply_warnings() { grep -c '^::warning::' "$CASE_DIR/apply.out"; }
+
+# seed_request KIND [NAME [CANCEL]]: what an earlier call of the action
+# recorded in the request file (kind named, custom, auto or none; CANCEL, its
+# cancel_on_violation, default false), for the next step run; seed_request
+# with no argument: no earlier call recorded anything.
+seed_request() {
+  rm -f "$CASE_DIR/seed_request.json"
+  if [[ $# -gt 0 ]]; then
+    jq -n --arg kind "$1" --arg name "${2:-}" --argjson cancel "${3:-false}" \
+      '{kind: $kind, name: $name, active_at_setup: "edamame", cancel_on_violation: $cancel}' > "$CASE_DIR/seed_request.json"
+  fi
+}
+seed_request_file() {
+  local request="$CASE_DIR/runner_temp/edamame-whitelist-request.json"
+  rm -f "$request"
+  if [[ -f "$CASE_DIR/seed_request.json" ]]; then cp "$CASE_DIR/seed_request.json" "$request"; fi
+}
+request_kind() { jq -r '.kind + "/" + .name' "$CASE_DIR/request.json" 2>/dev/null; }
+
+# A custom whitelist applies in place of the named whitelist (the daemon
+# loads custom_whitelist in place of the built-in lists; the two are not
+# merged), and the live whitelist check of a daemon started with a whitelist
+# name then checks the custom whitelist. The action's step "Apply this job's
+# whitelist", run as
+# action.yml has it, warns when `whitelist` is set together with
+# auto_whitelist, or with set_custom_whitelists and a path, and names the
+# whitelist that applies: with both, the custom whitelist file, loaded last.
+# With the auto-whitelist and cancel_on_violation, it adds what the live
+# check does to learning runs. It records cancel_on_violation with the
+# whitelist, for a later call's warning. Where the named whitelist applies,
+# or none is asked for, it does not warn.
+scenario_named_whitelist_replaced_by_custom_warns() {
+  begin named_whitelist_replaced_by_custom_warns
+  local inputs w a s p c live
+  live="If the daemon was started with a whitelist name or with check_whitelist, its live whitelist check (which cancel_on_violation acts on) is on and then checks"
+  step_body "Apply this job's whitelist" > "$CASE_DIR/apply_whitelist.sh"
+  check "the step has a body" between "$(grep -c . "$CASE_DIR/apply_whitelist.sh")" 20 300
+
+  apply_whitelist github_ubuntu true false "" false
+  check "named + auto: the step succeeds" eq "$APPLY_RC" 0
+  check "named + auto: one warning" eq "$(apply_warnings)" 1
+  check "named + auto: the warning, as it is" file_has_text "$CASE_DIR/apply.out" \
+    "::warning::whitelist ('github_ubuntu') is set together with auto_whitelist: the auto-whitelist applies in place of 'github_ubuntu'; the two are not merged. $live the auto-whitelist (README, \"Combining with Default Whitelists\")."
+  check "named + auto: the auto-whitelist is recorded" eq "$(request_kind)" "auto/custom_whitelist"
+  check "named + auto: the named whitelist is not set" file_lacks "$STUB_DIR/calls.log" "set-whitelist"
+
+  apply_whitelist github_ubuntu true false "" false true
+  check "named + auto + cancel_on_violation: one warning" eq "$(apply_warnings)" 1
+  check "named + auto + cancel_on_violation: it says learning runs are cancelled" file_has_text "$CASE_DIR/apply.out" \
+    "$live the auto-whitelist; if it was also started with cancel_on_violation, a learning run is then cancelled at its first endpoint not learned yet (the first learning run's whitelist is empty) (README, \"Combining with Default Whitelists\")."
+  check "named + auto + cancel_on_violation: cancel_on_violation is recorded" eq "$(jq -r '.cancel_on_violation' "$CASE_DIR/request.json")" true
+
+  apply_whitelist github_ubuntu false true ./custom.json false
+  check "named + custom: the step succeeds" eq "$APPLY_RC" 0
+  check "named + custom: one warning" eq "$(apply_warnings)" 1
+  check "named + custom: the warning, as it is" file_has_text "$CASE_DIR/apply.out" \
+    "::warning::whitelist ('github_ubuntu') is set together with set_custom_whitelists with custom_whitelists_path: the custom whitelist from ./custom.json applies in place of 'github_ubuntu'; the two are not merged. $live the custom whitelist (README, \"Combining with Default Whitelists\")."
+  check "named + custom: the custom whitelist is recorded" eq "$(request_kind)" "custom/custom_whitelist"
+  check "named + custom: the named whitelist is not set" file_lacks "$STUB_DIR/calls.log" "set-whitelist"
+
+  # The live check of a custom whitelist cancels on what it does not allow:
+  # nothing more to say about cancel_on_violation.
+  apply_whitelist github_ubuntu false true ./custom.json false true
+  check "named + custom + cancel_on_violation: one warning" eq "$(apply_warnings)" 1
+  check "named + custom + cancel_on_violation: about the custom whitelist only" file_has_text "$CASE_DIR/apply.out" \
+    "$live the custom whitelist (README, \"Combining with Default Whitelists\")."
+
+  # Both: the custom whitelist file is loaded after the auto-whitelist and
+  # applies; the step records auto_whitelist, as before.
+  apply_whitelist github_ubuntu true true ./custom.json false true
+  check "named + auto + custom: one warning" eq "$(apply_warnings)" 1
+  check "named + auto + custom: it names the custom whitelist file" file_has_text "$CASE_DIR/apply.out" \
+    "::warning::whitelist ('github_ubuntu') is set together with auto_whitelist and set_custom_whitelists with custom_whitelists_path: the custom whitelist from ./custom.json (loaded after the auto-whitelist) applies in place of 'github_ubuntu'; the two are not merged. $live the custom whitelist (README, \"Combining with Default Whitelists\")."
+  check "named + auto + custom: the auto-whitelist is recorded" eq "$(request_kind)" "auto/custom_whitelist"
+
+  # A file that is created at the teardown is not loaded: the auto-whitelist
+  # applies.
+  apply_whitelist github_ubuntu true true ./custom.json true
+  check "named + auto + a file to create: it names the auto-whitelist" file_has_text "$CASE_DIR/apply.out" \
+    "::warning::whitelist ('github_ubuntu') is set together with auto_whitelist: the auto-whitelist applies in place of 'github_ubuntu'"
+
+  # The named whitelist applies: a custom whitelist that is created at the
+  # teardown, a set_custom_whitelists without a path, a path without
+  # set_custom_whitelists, or no custom whitelist at all.
+  for inputs in "github_ubuntu|false|true|./custom.json|true" "github_ubuntu|false|true||false" \
+    "github_ubuntu|false|false|./custom.json|false" "github_ubuntu|false|false||false"; do
+    IFS='|' read -r w a s p c <<< "$inputs"
+    apply_whitelist "$w" "$a" "$s" "$p" "$c"
+    check "$inputs: the step succeeds" eq "$APPLY_RC" 0
+    check "$inputs: no warning" eq "$(apply_warnings)" 0
+    check "$inputs: the named whitelist is recorded" eq "$(request_kind)" "named/github_ubuntu"
+    check "$inputs: and set" file_has "$STUB_DIR/calls.log" "set-whitelist github_ubuntu"
+  done
+
+  # No named whitelist: nothing is replaced.
+  apply_whitelist "" true false "" false
+  check "auto alone: no warning" eq "$(apply_warnings)" 0
+  check "auto alone: recorded" eq "$(request_kind)" "auto/custom_whitelist"
+  apply_whitelist "" false true ./custom.json false
+  check "custom alone: no warning" eq "$(apply_warnings)" 0
+  check "custom alone: recorded" eq "$(request_kind)" "custom/custom_whitelist"
+  apply_whitelist "" false false "" false
+  check "nothing asked: the step succeeds" eq "$APPLY_RC" 0
+  check "nothing asked: no warning" eq "$(apply_warnings)" 0
+  check "nothing asked: recorded" eq "$(request_kind)" "none/"
+  finish_case named_whitelist_replaced_by_custom_warns
+}
+
+# check_whitelist without a whitelist name (edamame_posture 2.3.5): the
+# daemon's live check reads the auto-whitelist, empty in the first learning
+# run, and with cancel_on_violation a learning run may be cancelled at its
+# first endpoint not learned yet. The setup says so once. Not without
+# cancel_on_violation, not without check_whitelist, not with a custom
+# whitelist file (it applies in place of the auto-whitelist), not without the
+# auto-whitelist; with a name, the named-whitelist warning says it instead.
+scenario_check_whitelist_without_a_name_warns_for_learning_runs() {
+  begin check_whitelist_without_a_name_warns_for_learning_runs
+  local inputs w a s p c cancel check
+  step_body "Apply this job's whitelist" > "$CASE_DIR/apply_whitelist.sh"
+
+  apply_whitelist "" true false "" false true true
+  check "check + auto + cancel: the step succeeds" eq "$APPLY_RC" 0
+  check "check + auto + cancel: one warning" eq "$(apply_warnings)" 1
+  check "check + auto + cancel: the warning, as it is" file_has_text "$CASE_DIR/apply.out" \
+    "::warning::check_whitelist, auto_whitelist and cancel_on_violation are set without a whitelist name: a learning run may be cancelled at its first endpoint that is not learned yet (README, \"Combining with Default Whitelists\")."
+  check "check + auto + cancel: the auto-whitelist is recorded" eq "$(request_kind)" "auto/custom_whitelist"
+
+  for inputs in "|true|false||false|false|true" "|true|false||false|true|false" \
+    "|true|true|./custom.json|false|true|true"; do
+    IFS='|' read -r w a s p c cancel check <<< "$inputs"
+    apply_whitelist "$w" "$a" "$s" "$p" "$c" "$cancel" "$check"
+    check "$inputs: the step succeeds" eq "$APPLY_RC" 0
+    check "$inputs: no warning" eq "$(apply_warnings)" 0
+  done
+  # check + cancel with no whitelist at all: the warning of
+  # check_whitelist_without_any_whitelist_warns, not this one.
+  apply_whitelist "" false false "" false true true
+  check "check + cancel, no whitelist: the step succeeds" eq "$APPLY_RC" 0
+  check "check + cancel, no whitelist: not the learning-run warning" file_lacks "$CASE_DIR/apply.out" "set without a whitelist name"
+
+  apply_whitelist github_ubuntu true false "" false true true
+  check "named + check + auto + cancel: one warning" eq "$(apply_warnings)" 1
+  check "named + check + auto + cancel: the named-whitelist warning" file_has_text "$CASE_DIR/apply.out" \
+    "::warning::whitelist ('github_ubuntu') is set together with auto_whitelist"
+  check "named + check + auto + cancel: not the unnamed one" file_lacks "$CASE_DIR/apply.out" "set without a whitelist name"
+  finish_case check_whitelist_without_a_name_warns_for_learning_runs
+}
+
+# check_whitelist when the call loads no whitelist at all (no whitelist, no
+# custom whitelist file, no auto_whitelist): edamame_posture 2.3.5 starts the
+# daemon's live check without a name, and the step "Apply this job's
+# whitelist" warns in one line that the end-of-job gate checks nothing and
+# the live check has no whitelist of this job to check, with or without
+# cancel_on_violation, beside the warning about an inherited whitelist. A
+# create run loads none either (it only writes its file), and the warning
+# says so. Without check_whitelist, or with a whitelist
+# loaded, it does not.
+scenario_check_whitelist_without_any_whitelist_warns() {
+  begin check_whitelist_without_any_whitelist_warns
+  local nothing="::warning::check_whitelist is set, but this run loads no whitelist (it names none, auto_whitelist is off, and it loads no custom whitelist file; a create run only writes one): the end-of-job whitelist gate checks nothing, and the daemon's live whitelist check has no whitelist of this job to check."
+  local cancel inputs w a s p c
+  step_body "Apply this job's whitelist" > "$CASE_DIR/apply_whitelist.sh"
+
+  for cancel in false true; do
+    apply_whitelist "" false false "" false "$cancel" true
+    check "check, no whitelist, cancel $cancel: the step succeeds" eq "$APPLY_RC" 0
+    check "check, no whitelist, cancel $cancel: one warning" eq "$(apply_warnings)" 1
+    check "check, no whitelist, cancel $cancel: the warning, as it is" file_has_text "$CASE_DIR/apply.out" "$nothing"
+    check "check, no whitelist, cancel $cancel: none is recorded" eq "$(request_kind)" "none/"
+    check "check, no whitelist, cancel $cancel: none requested" file_has_text "$CASE_DIR/apply.out" "Whitelist: none requested"
+  done
+
+  apply_whitelist "" false false "" false true true edamame
+  check "check, an inherited whitelist: the step succeeds" eq "$APPLY_RC" 0
+  check "check, an inherited whitelist: two warnings" eq "$(apply_warnings)" 2
+  check "check, an inherited whitelist: this job loads none" file_has_text "$CASE_DIR/apply.out" "$nothing"
+  check "check, an inherited whitelist: the inherited one" file_has_text "$CASE_DIR/apply.out" \
+    "::warning::The daemon enforces whitelist 'edamame', which this job did not ask for"
+
+  apply_whitelist "" false true ./custom.json true true true
+  check "check, a create run: the step succeeds" eq "$APPLY_RC" 0
+  check "check, a create run: the warning" file_has_text "$CASE_DIR/apply.out" "$nothing"
+
+  apply_whitelist "" false false "" false true false
+  check "no check, no whitelist: no warning" eq "$(apply_warnings)" 0
+
+  for inputs in "github_ubuntu|false|false||false" "|true|false||false" "|false|true|./custom.json|false"; do
+    IFS='|' read -r w a s p c <<< "$inputs"
+    apply_whitelist "$w" "$a" "$s" "$p" "$c" false true
+    check "$inputs, check: the step succeeds" eq "$APPLY_RC" 0
+    check "$inputs, check: a whitelist is loaded, not this warning" file_lacks "$CASE_DIR/apply.out" "this run loads no whitelist"
+  done
+  finish_case check_whitelist_without_any_whitelist_warns
+}
+
+# A later call of the action in the job that loads a custom whitelist in
+# place of a named whitelist an earlier call applied (the request file says
+# kind "named") says so, naming that whitelist: the step "Apply this job's
+# whitelist" when the call sets up again, the step "Apply custom whitelists
+# if provided", and the auto-whitelist setup. One warning per call: the first
+# of them records what the call loads, and the steps after it read that.
+scenario_named_whitelist_replaced_in_a_later_call_warns() {
+  begin named_whitelist_replaced_in_a_later_call_warns
+  local request="$CASE_DIR/runner_temp/edamame-whitelist-request.json" kind custom_file
+  local earlier="::warning::whitelist 'github_ubuntu', which an earlier call of the action applied in this job, is replaced by"
+  local tail="the two are not merged. If the daemon was started with a whitelist name or with check_whitelist, its live whitelist check (which cancel_on_violation acts on) is on and then checks"
+  local learning="; if it was also started with cancel_on_violation, a learning run is then cancelled at its first endpoint not learned yet (the first learning run's whitelist is empty) (README"
+  step_body "Apply this job's whitelist" > "$CASE_DIR/apply_whitelist.sh"
+  step_body "Apply custom whitelists if provided" > "$CASE_DIR/apply_custom.sh"
+  step_body "Set up the auto-whitelist" > "$CASE_DIR/auto_setup.sh"
+  check "the custom step has a body" between "$(grep -c . "$CASE_DIR/apply_custom.sh")" 10 100
+  check "the auto-whitelist setup step has a body" between "$(grep -c . "$CASE_DIR/auto_setup.sh")" 5 100
+
+  # A call that sets up again, with a custom whitelist and no `whitelist`.
+  seed_request named github_ubuntu
+  apply_whitelist "" false true ./custom.json false
+  check "set up again with a custom whitelist: the step succeeds" eq "$APPLY_RC" 0
+  check "set up again with a custom whitelist: one warning" eq "$(apply_warnings)" 1
+  check "set up again with a custom whitelist: the warning, as it is" file_has_text "$CASE_DIR/apply.out" \
+    "$earlier the custom whitelist from ./custom.json; $tail the custom whitelist (README, \"Combining with Default Whitelists\")."
+  check "set up again with a custom whitelist: the custom whitelist is recorded" eq "$(request_kind)" "custom/custom_whitelist"
+  apply_whitelist "" true false "" false
+  check "set up again with the auto-whitelist: it names the auto-whitelist" file_has_text "$CASE_DIR/apply.out" \
+    "$earlier the auto-whitelist; $tail the auto-whitelist (README, \"Combining with Default Whitelists\")."
+  apply_whitelist "" true true ./custom.json false
+  check "set up again with both: it names the custom whitelist file" file_has_text "$CASE_DIR/apply.out" \
+    "$earlier the custom whitelist from ./custom.json (loaded after the auto-whitelist); $tail the custom whitelist"
+  # The cancel_on_violation recorded with the named whitelist: what the live
+  # check does to learning runs, said for the auto-whitelist only.
+  seed_request named github_ubuntu true
+  apply_whitelist "" true false "" false
+  check "set up again with the auto-whitelist, cancel recorded: the learning runs" file_has_text "$CASE_DIR/apply.out" \
+    "$earlier the auto-whitelist; $tail the auto-whitelist$learning"
+  seed_request named github_ubuntu true
+  apply_whitelist "" false true ./custom.json false
+  check "set up again with a custom whitelist, cancel recorded: nothing about learning runs" file_lacks "$CASE_DIR/apply.out" "learning run"
+  seed_request named github_ubuntu false
+  apply_whitelist "" true false "" false
+  check "set up again with the auto-whitelist, no cancel recorded: one warning" eq "$(apply_warnings)" 1
+  check "set up again with the auto-whitelist, no cancel recorded: nothing about learning runs" file_lacks "$CASE_DIR/apply.out" "learning run"
+  seed_request named github_ubuntu
+  # This call's own `whitelist` is the one replaced: one warning, about it.
+  apply_whitelist github_macos false true ./custom.json false
+  check "set up again with a whitelist of its own: one warning" eq "$(apply_warnings)" 1
+  check "set up again with a whitelist of its own: about it" file_has_text "$CASE_DIR/apply.out" \
+    "::warning::whitelist ('github_macos') is set together with"
+  for kind in custom auto none; do
+    seed_request "$kind" custom_whitelist
+    apply_whitelist "" false true ./custom.json false
+    check "set up again after a $kind whitelist: no warning" eq "$(apply_warnings)" 0
+  done
+  seed_request
+  apply_whitelist "" false true ./custom.json false
+  check "set up again after no recorded whitelist: no warning" eq "$(apply_warnings)" 0
+
+  # A call without the setup inputs: the custom step alone.
+  custom_file="$CASE_DIR/home/custom.json"
+  whitelist_json api.github.com > "$custom_file"
+  # apply_custom [WHITELIST]: the custom step, with this call's `whitelist`.
+  apply_custom() {
+    seed_request_file
+    env CUSTOM_WHITELISTS_PATH="$custom_file" REQUESTED_WHITELIST="${1:-}" \
+      RUNNER_TEMP="$CASE_DIR/runner_temp" HOME="$CASE_DIR/home" \
+      STUB_DIR="$STUB_DIR" PATH="$CASE_DIR/bin:$PATH" GITHUB_ACTION_PATH="$ROOT" \
+      EDAMAME_POSTURE_CMD="$CASE_DIR/bin/edamame_posture" \
+      bash "$CASE_DIR/apply_custom.sh" > "$CASE_DIR/custom.out" 2>&1
+    CUSTOM_RC=$?
+  }
+  seed_request named github_ubuntu
+  apply_custom
+  check "custom step: it succeeds" eq "$CUSTOM_RC" 0
+  check "custom step: one warning" eq "$(grep -c '^::warning::' "$CASE_DIR/custom.out")" 1
+  check "custom step: the warning, as it is" file_has_text "$CASE_DIR/custom.out" \
+    "$earlier the custom whitelist from $custom_file; $tail the custom whitelist (README, \"Combining with Default Whitelists\")."
+  check "custom step: the custom whitelist is recorded" eq "$(jq -r '.kind + "/" + .name + "/" + .active_at_setup' "$request")" "custom/custom_whitelist/edamame"
+  for kind in custom auto none; do
+    seed_request "$kind" custom_whitelist
+    apply_custom
+    check "custom step after a $kind whitelist: it succeeds" eq "$CUSTOM_RC" 0
+    check "custom step after a $kind whitelist: no warning" eq "$(grep -c '^::warning::' "$CASE_DIR/custom.out")" 0
+  done
+  seed_request
+  apply_custom
+  check "custom step after no recorded whitelist: no warning" eq "$(grep -c '^::warning::' "$CASE_DIR/custom.out")" 0
+
+  # A call that sets up the auto-whitelist without the setup inputs.
+  # auto_setup SET_CUSTOM PATH CREATE [WHITELIST [CANCEL]]: the auto setup
+  # step, with this call's inputs.
+  auto_setup() {
+    seed_request_file
+    env "${CASE_ENV[@]}" GITHUB_ACTION_PATH="$ROOT" SET_CUSTOM_WHITELISTS="$1" CUSTOM_WHITELISTS_PATH="$2" \
+      CREATE_CUSTOM_WHITELISTS="$3" REQUESTED_WHITELIST="${4:-}" CANCEL_ON_VIOLATION="${5:-false}" \
+      bash "$CASE_DIR/auto_setup.sh" > "$CASE_DIR/setup.out" 2>&1
+    AUTO_RC=$?
+  }
+  seed_request named github_ubuntu
+  auto_setup false "" false
+  check "auto setup: it succeeds" eq "$AUTO_RC" 0
+  check "auto setup: one warning" eq "$(grep -c '^::warning::' "$CASE_DIR/setup.out")" 1
+  check "auto setup: the warning, as it is" file_has_text "$CASE_DIR/setup.out" \
+    "$earlier the auto-whitelist; $tail the auto-whitelist (README, \"Combining with Default Whitelists\")."
+  check "auto setup: the auto-whitelist is recorded" eq "$(jq -r '.kind + "/" + .name + "/" + .active_at_setup' "$request")" "auto/custom_whitelist/edamame"
+  seed_request named github_ubuntu true
+  auto_setup false "" false
+  check "auto setup, cancel recorded: the learning runs" file_has_text "$CASE_DIR/setup.out" \
+    "$earlier the auto-whitelist; $tail the auto-whitelist$learning"
+  seed_request named github_ubuntu
+  auto_setup true ./custom.json false
+  check "auto setup with a custom whitelist file: it names the file" file_has_text "$CASE_DIR/setup.out" \
+    "$earlier the custom whitelist from ./custom.json (loaded after the auto-whitelist); $tail the custom whitelist"
+  seed_request named github_ubuntu
+  auto_setup true ./custom.json true
+  check "auto setup with a file to create: it names the auto-whitelist" file_has_text "$CASE_DIR/setup.out" \
+    "$earlier the auto-whitelist;"
+  for kind in auto none; do
+    seed_request "$kind" custom_whitelist
+    auto_setup false "" false
+    check "auto setup after a $kind whitelist: it succeeds" eq "$AUTO_RC" 0
+    check "auto setup after a $kind whitelist: no warning" eq "$(grep -c '^::warning::' "$CASE_DIR/setup.out")" 0
+    check "auto setup after a $kind whitelist: the auto-whitelist is recorded" eq "$(jq -r '.kind' "$request")" auto
+  done
+  # Both in one call: the auto setup warns, naming the file, and the custom
+  # step after it says nothing more.
+  seed_request named github_ubuntu
+  auto_setup true "$custom_file" false
+  check "both in one call: the auto setup warns" eq "$(grep -c '^::warning::' "$CASE_DIR/setup.out")" 1
+  cp "$request" "$CASE_DIR/seed_request.json"
+  apply_custom
+  check "both in one call: the custom step succeeds" eq "$CUSTOM_RC" 0
+  check "both in one call: the custom step does not warn again" eq "$(grep -c '^::warning::' "$CASE_DIR/custom.out")" 0
+  check "both in one call: the custom whitelist is recorded last" eq "$(jq -r '.kind' "$request")" custom
+
+  # The job's first call, without the step "Apply this job's whitelist" (no
+  # setup inputs, or a call that reads the attack pattern findings): no
+  # request file yet, so the call's own `whitelist` is the named one, and the
+  # warning is the same call's.
+  local same="::warning::whitelist ('github_ubuntu') is set together with"
+  seed_request
+  auto_setup false "" false github_ubuntu
+  check "first call, auto setup: it succeeds" eq "$AUTO_RC" 0
+  check "first call, auto setup: one warning" eq "$(grep -c '^::warning::' "$CASE_DIR/setup.out")" 1
+  check "first call, auto setup: the warning, as it is" file_has_text "$CASE_DIR/setup.out" \
+    "$same auto_whitelist: the auto-whitelist applies in place of 'github_ubuntu'; $tail the auto-whitelist (README, \"Combining with Default Whitelists\")."
+  check "first call, auto setup: the auto-whitelist is recorded" eq "$(jq -r '.kind' "$request")" auto
+  seed_request
+  auto_setup false "" false github_ubuntu true
+  check "first call, auto setup with cancel_on_violation: the learning runs" file_has_text "$CASE_DIR/setup.out" \
+    "$same auto_whitelist: the auto-whitelist applies in place of 'github_ubuntu'; $tail the auto-whitelist$learning"
+  seed_request
+  auto_setup true "$custom_file" false github_ubuntu
+  check "first call, auto setup with a file: it names the file" file_has_text "$CASE_DIR/setup.out" \
+    "$same auto_whitelist and set_custom_whitelists with custom_whitelists_path: the custom whitelist from $custom_file (loaded after the auto-whitelist)"
+  cp "$request" "$CASE_DIR/seed_request.json"
+  apply_custom github_ubuntu
+  check "first call, the custom step after the auto setup: no warning again" eq "$(grep -c '^::warning::' "$CASE_DIR/custom.out")" 0
+  seed_request
+  apply_custom github_ubuntu
+  check "first call, custom step: it succeeds" eq "$CUSTOM_RC" 0
+  check "first call, custom step: one warning" eq "$(grep -c '^::warning::' "$CASE_DIR/custom.out")" 1
+  check "first call, custom step: the warning, as it is" file_has_text "$CASE_DIR/custom.out" \
+    "$same set_custom_whitelists with custom_whitelists_path: the custom whitelist from $custom_file applies in place of 'github_ubuntu'; $tail the custom whitelist (README, \"Combining with Default Whitelists\")."
+  # With a request file, the step "Apply this job's whitelist" saw this
+  # call's or an earlier call's `whitelist`: only a named record warns.
+  seed_request none ""
+  auto_setup false "" false github_ubuntu
+  check "a recorded none, auto setup with a whitelist: no warning" eq "$(grep -c '^::warning::' "$CASE_DIR/setup.out")" 0
+  seed_request none ""
+  apply_custom github_ubuntu
+  check "a recorded none, custom step with a whitelist: no warning" eq "$(grep -c '^::warning::' "$CASE_DIR/custom.out")" 0
+  seed_request
+  finish_case named_whitelist_replaced_in_a_later_call_warns
+}
+
+# one_warning_line FILE: FILE holds one line, a ::warning::, and no CR (the
+# runner reads a lone CR as the end of a line too).
+one_warning_line() {
+  [[ "$(grep -c . "$1")" == 1 && "$(grep -c $'\r' "$1")" == 0 ]] && grep -q '^::warning::' "$1"
+}
+
+# whitelist_replaced.sh prints values the workflow passes (a custom
+# whitelist path, a whitelist name, the name the request file records): each
+# is flattened to the warning's one line, with no CR or LF left, so none can
+# begin a workflow command of its own. The script exits 0 whatever the request
+# file holds, and says nothing unless it records a named whitelist by name.
+scenario_whitelist_replaced_one_line_never_fails() {
+  begin whitelist_replaced_one_line_never_fails
+  local script="$ROOT/scripts/whitelist_replaced.sh" rt="$CASE_DIR/wr_rt" out="$CASE_DIR/wr.out" rc=0 request text
+  request="$rt/edamame-whitelist-request.json"
+  mkdir -p "$rt"
+  wr() { RUNNER_TEMP="$rt" bash "$script" "$@" > "$out" 2>&1; rc=$?; }
+  wr custom $'./a\r\n::error::path' $'gh\n::error::name' true
+  check "same call, CR LF in the path, LF in the name: exit 0" eq "$rc" 0
+  check "same call, CR LF and LF: one warning line, no CR" one_warning_line "$out"
+  wr auto+custom $'./a\r::error::cr' $'gh\r::error::cr' true
+  check "same call, a lone CR in the path and the name: one warning line, no CR" one_warning_line "$out"
+  printf '%s' '{"kind":"named","name":"gh\r\n::error::earlier"}' > "$request"
+  wr custom $'./b\n::error::path'
+  check "later call, CR LF in the recorded name: exit 0" eq "$rc" 0
+  check "later call, CR LF in the recorded name: one warning line, no CR" one_warning_line "$out"
+  for text in '<html>' '[1]' '{"kind":3}' '{"kind":"named"}' '{"kind":"named","name":""}' \
+    '{"kind":"named","name":{"a":1}}' '{"kind":"named","name":"a"}{"kind":"named","name":"b"}'; do
+    printf '%s' "$text" > "$request"
+    wr auto
+    check "request file $text: exit 0" eq "$rc" 0
+    check "request file $text: nothing said" eq "$(grep -c . "$out")" 0
+  done
+  rm -f "$request"
+  mkdir "$request"
+  wr auto
+  check "request file is a directory: exit 0" eq "$rc" 0
+  rmdir "$request"
+  finish_case whitelist_replaced_one_line_never_fails
+}
+
+# The steps that call whitelist_replaced.sh run under set -u: every variable
+# their script reads comes from the step's env, the runner (RUNNER_TEMP,
+# GITHUB_ACTION_PATH, HOME, PATH), the action's earlier steps
+# (EDAMAME_POSTURE_CMD) or the script itself. A tested body with an env the
+# step does not have fails every job that reaches it.
+scenario_whitelist_steps_have_their_env() {
+  begin whitelist_steps_have_their_env
+  local s body v read_vars assigned envs
+  for s in "Apply this job's whitelist" "Set up the auto-whitelist" "Apply custom whitelists if provided"; do
+    body=$(step_body "$s")
+    read_vars=$(printf '%s\n' "$body" | grep -oE '\$\{?[A-Z][A-Z0-9_]*' | tr -d '\044{' | awk '!seen[$0]++')
+    assigned=$(printf '%s\n' "$body" | grep -oE '(^|[[:space:];(])(local )?[A-Z][A-Z0-9_]*=' | grep -oE '[A-Z][A-Z0-9_]*' | awk '!seen[$0]++')
+    envs=$(step_block "$s" | grep -oE '^        [A-Z][A-Z0-9_]*: ' | tr -d ' :')
+    check "$s: reads some variables" between "$(grep -c . <<< "$read_vars")" 3 40
+    for v in $read_vars; do
+      case "$v" in RUNNER_TEMP | GITHUB_ACTION_PATH | HOME | PATH | EDAMAME_POSTURE_CMD) continue ;; esac
+      if ! grep -qx -- "$v" <<< "$assigned"; then
+        check "$s: $v is in the step's env" eq "$(grep -cx -- "$v" <<< "$envs")" 1
+      fi
+    done
+  done
+  finish_case whitelist_steps_have_their_env
+}
+
+# add_run_artifact ID NAME CREATED [EXPIRED]: an artifact of this workflow run
+# (RUN_ID), as the run's artifact listing reports it.
+add_run_artifact() {
+  [[ -f "$STUB_DIR/run_artifacts.json" ]] || echo '{"total_count":0,"artifacts":[]}' > "$STUB_DIR/run_artifacts.json"
+  jq --argjson id "$1" --arg name "$2" --arg created "$3" --argjson expired "${4:-false}" --argjson run "$RUN_ID" \
+    '.total_count += 1 | .artifacts += [{id: $id, name: $name, expired: $expired, created_at: $created,
+      workflow_run: {id: $run, repository_id: 1, head_repository_id: 1, head_branch: "main"}}]' \
+    "$STUB_DIR/run_artifacts.json" > "$STUB_DIR/run_artifacts.tmp" && mv "$STUB_DIR/run_artifacts.tmp" "$STUB_DIR/run_artifacts.json"
+}
+collision_warnings() {
+  grep -c "^::warning::auto_whitelist: this workflow run already holds artifact $ARTIFACT, uploaded by another job" "$CASE_DIR/teardown.out"
+}
+collision_check_warnings() {
+  grep -c "^::warning::auto_whitelist: could not check whether another job of this workflow run uploaded the same artifact" "$CASE_DIR/teardown.out"
+}
+run_listing_calls() { grep -c "/actions/runs/$RUN_ID/artifacts?name=$ARTIFACT&" "$STUB_DIR/calls.log"; }
+
+# Two jobs of one workflow run that name the same pool upload one artifact
+# name, and the later upload replaces the earlier: what the first learned is
+# lost. The teardown reads this run's artifacts of the pool and warns when
+# another job already uploaded one, naming the README section. The warning
+# changes no verdict, export or exit.
+scenario_pool_shared_in_this_run_warns() {
+  begin pool_shared_in_this_run_warns
+  one_eligible 4 2
+  run_step setup
+  add_run_artifact 601 "$ARTIFACT" "2026-09-29T10:20:00Z"
+  add_run_artifact 602 "edamame-auto-whitelist-macos-latest-macos-arm64" "2026-09-29T10:21:00Z"
+  run_step teardown
+  check "teardown succeeds" eq "$?" 0
+  check "one warning about the shared pool" eq "$(collision_warnings)" 1
+  check "it gives when the other job uploaded" file_has_text "$CASE_DIR/teardown.out" "uploaded by another job at 2026-09-29T10:20:00Z."
+  check "it names the README section" file_has_text "$CASE_DIR/teardown.out" '(README, "Artifact naming (runner pools)")'
+  check "the job summary says so" file_has_text "$CASE_DIR/summary.md" "Another job of this workflow run already uploaded artifact \`$ARTIFACT\`"
+  check "no warning about the check" eq "$(collision_check_warnings)" 0
+  check "this run's artifacts of this pool are listed" eq "$(run_listing_calls)" 1
+  check "the first attempt reads no attempt" file_lacks "$STUB_DIR/calls.log" "/attempts/"
+  check "learning verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" learning
+  check "upload requested" file_has "$CASE_DIR/github_env" "AUTO_WHITELIST_UPLOAD=true"
+  run_step finalize
+  check "finalize passes" eq "$?" 0
+
+  # An enforcing run with a violation: the warning beside it, the job fails
+  # on the violation as before.
+  new_case pool_shared_in_this_run_warns-violation
+  one_eligible 7 3
+  run_step setup
+  gist_exception
+  add_run_artifact 601 "$ARTIFACT" "2026-09-29T10:20:00Z"
+  run_step teardown
+  check "violation: teardown records it" eq "$?" 0
+  check "violation: one warning about the shared pool" eq "$(collision_warnings)" 1
+  check "violation: verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" violation
+  run_step finalize
+  check "violation: finalize fails the job" eq "$?" 1
+  finish_case pool_shared_in_this_run_warns
+}
+
+# Without another job's artifact of this pool in this run, nothing is said:
+# none at all, only another pool's, or an expired one. A run that uploads
+# nothing (a refused first run) does not check.
+scenario_pool_not_shared_is_silent() {
+  begin pool_not_shared_is_silent
+  local variant
+  for variant in none other_pool expired; do
+    new_case "pool_not_shared_is_silent-$variant"
+    one_eligible 4 2
+    run_step setup
+    case "$variant" in
+      other_pool) add_run_artifact 602 "edamame-auto-whitelist-macos-latest-macos-arm64" "2026-09-29T10:21:00Z" ;;
+      expired) add_run_artifact 603 "$ARTIFACT" "2026-09-29T10:22:00Z" true ;;
+    esac
+    run_step teardown
+    check "$variant: teardown succeeds" eq "$?" 0
+    check "$variant: the run's artifacts are listed" eq "$(run_listing_calls)" 1
+    check "$variant: no warning" eq "$(grep -c '^::warning::' "$CASE_DIR/teardown.out")" 0
+    check "$variant: nothing in the summary" file_lacks "$CASE_DIR/summary.md" "Another job of this workflow run"
+  done
+
+  new_case pool_not_shared_is_silent-refused-first-run
+  run_step setup
+  echo '{"success": false, "error": "capture is not running"}' > "$STUB_DIR/evaluate.json"
+  add_run_artifact 601 "$ARTIFACT" "2026-09-29T10:20:00Z"
+  run_step teardown
+  check "refused first run: nothing to upload" file_has "$CASE_DIR/github_env" "AUTO_WHITELIST_UPLOAD=false"
+  check "refused first run: no listing" eq "$(run_listing_calls)" 0
+  check "refused first run: no warning about the pool" eq "$(collision_warnings)" 0
+  finish_case pool_not_shared_is_silent
+}
+
+# The check only reads: when the run's artifacts cannot be listed, or this
+# attempt's start cannot be read, the teardown warns about the check and goes
+# on, with the verdict, exports and exits it has without it.
+scenario_pool_collision_check_error_is_a_warning() {
+  begin pool_collision_check_error_is_a_warning
+  local mode
+  for mode in learning conforming; do
+    new_case "pool_collision_check_error_is_a_warning-$mode"
+    if [[ "$mode" == learning ]]; then one_eligible 4 2; else one_eligible 7 3; fi
+    run_step setup
+    add_run_artifact 601 "$ARTIFACT" "2026-09-29T10:20:00Z"
+    echo "gh: Server Error (HTTP 502)" > "$STUB_DIR/fail_run_artifacts"
+    run_step teardown
+    check "$mode: teardown succeeds" eq "$?" 0
+    check "$mode: one warning about the check" eq "$(collision_check_warnings)" 1
+    check "$mode: it says what failed" file_has_text "$CASE_DIR/teardown.out" "listing this run's artifacts named $ARTIFACT failed: gh: Server Error (HTTP 502)"
+    check "$mode: and that the result is not changed" file_has_text "$CASE_DIR/teardown.out" "The check is skipped; the job's result is not changed."
+    check "$mode: no warning about the pool" eq "$(collision_warnings)" 0
+    check "$mode: verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" "$mode"
+    check "$mode: upload requested" file_has "$CASE_DIR/github_env" "AUTO_WHITELIST_UPLOAD=true"
+    run_step finalize
+    check "$mode: finalize passes" eq "$?" 0
+  done
+
+  new_case pool_collision_check_error_is_a_warning-attempt
+  one_eligible 4 2
+  run_step setup GITHUB_RUN_ATTEMPT=2
+  echo "gh: Server Error (HTTP 500)" > "$STUB_DIR/fail_attempt"
+  run_step teardown GITHUB_RUN_ATTEMPT=2
+  check "attempt: teardown succeeds" eq "$?" 0
+  check "attempt: one warning about the check" eq "$(collision_check_warnings)" 1
+  check "attempt: it says what failed" file_has_text "$CASE_DIR/teardown.out" "reading when attempt 2 of this run started failed: gh: Server Error (HTTP 500)"
+
+  new_case pool_collision_check_error_is_a_warning-no-start
+  one_eligible 4 2
+  run_step setup GITHUB_RUN_ATTEMPT=2
+  mkdir -p "$STUB_DIR/attempts"
+  echo '{"id": 9000, "run_attempt": 2}' > "$STUB_DIR/attempts/2.json"
+  run_step teardown GITHUB_RUN_ATTEMPT=2
+  check "no start time: teardown succeeds" eq "$?" 0
+  check "no start time: one warning about the check" eq "$(collision_check_warnings)" 1
+  check "no start time: it says why" file_has_text "$CASE_DIR/teardown.out" "the answer holds no start time (run_started_at)"
+  finish_case pool_collision_check_error_is_a_warning
+}
+
+# In a re-run attempt, the artifact this job uploaded in an earlier attempt
+# is still listed: only the artifacts created since this attempt started
+# count.
+scenario_pool_collision_in_a_rerun_counts_this_attempt() {
+  begin pool_collision_in_a_rerun_counts_this_attempt
+  one_eligible 4 2
+  run_step setup GITHUB_RUN_ATTEMPT=2
+  mkdir -p "$STUB_DIR/attempts"
+  echo '{"id": 9000, "run_attempt": 2, "run_started_at": "2026-09-29T09:58:00Z"}' > "$STUB_DIR/attempts/2.json"
+  add_run_artifact 601 "$ARTIFACT" "2026-09-29T09:30:00Z"
+  run_step teardown GITHUB_RUN_ATTEMPT=2
+  check "an earlier attempt's artifact: teardown succeeds" eq "$?" 0
+  check "an earlier attempt's artifact: this attempt's start is read" file_has "$STUB_DIR/calls.log" "actions/runs/$RUN_ID/attempts/2"
+  check "an earlier attempt's artifact: no warning" eq "$(grep -c '^::warning::' "$CASE_DIR/teardown.out")" 0
+  add_run_artifact 602 "$ARTIFACT" "2026-09-29T10:12:00Z"
+  run_step teardown GITHUB_RUN_ATTEMPT=2
+  check "this attempt's artifact: teardown succeeds" eq "$?" 0
+  check "this attempt's artifact: one warning" eq "$(collision_warnings)" 1
+  check "this attempt's artifact: the newest is named" file_has_text "$CASE_DIR/teardown.out" "uploaded by another job at 2026-09-29T10:12:00Z."
+  finish_case pool_collision_in_a_rerun_counts_this_attempt
+}
+
+# Only an artifact of exactly this pool's name is another job's upload: a
+# name that starts with it, or one it starts with, is another pool. A page of
+# the run's listing after the first counts like the first.
+scenario_pool_collision_reads_the_exact_name_on_every_page() {
+  begin pool_collision_reads_the_exact_name_on_every_page
+  local variant
+  for variant in longer shorter; do
+    new_case "pool_collision_reads_the_exact_name_on_every_page-$variant"
+    one_eligible 4 2
+    run_step setup
+    case "$variant" in
+      longer) add_run_artifact 604 "$ARTIFACT-2" "2026-09-29T10:20:00Z" ;;
+      shorter) add_run_artifact 605 "${ARTIFACT%-x64}" "2026-09-29T10:20:00Z" ;;
+    esac
+    run_step teardown
+    check "$variant: teardown succeeds" eq "$?" 0
+    check "$variant: no warning" eq "$(grep -c '^::warning::' "$CASE_DIR/teardown.out")" 0
+  done
+
+  new_case pool_collision_reads_the_exact_name_on_every_page-second-page
+  one_eligible 4 2
+  run_step setup
+  add_run_artifact 602 "edamame-auto-whitelist-macos-latest-macos-arm64" "2026-09-29T10:21:00Z"
+  jq -n --arg name "$ARTIFACT" --argjson run "$RUN_ID" \
+    '{total_count: 2, artifacts: [{id: 606, name: $name, expired: false, created_at: "2026-09-29T10:22:00Z",
+      workflow_run: {id: $run}}]}' > "$STUB_DIR/run_artifacts_page2.json"
+  run_step teardown
+  check "second page: teardown succeeds" eq "$?" 0
+  check "second page: one warning about the shared pool" eq "$(collision_warnings)" 1
+  check "second page: it gives that upload's time" file_has_text "$CASE_DIR/teardown.out" "uploaded by another job at 2026-09-29T10:22:00Z."
+  finish_case pool_collision_reads_the_exact_name_on_every_page
+}
+
+# A listing the teardown cannot read (gh answers, but not with the run's
+# artifacts) is one warning about the check, never a failure: the verdict,
+# the upload and the exit stay as they are.
+scenario_pool_collision_unreadable_listing_is_a_warning() {
+  begin pool_collision_unreadable_listing_is_a_warning
+  local variant attempt
+  for variant in html array number_time; do
+    new_case "pool_collision_unreadable_listing_is_a_warning-$variant"
+    attempt=1
+    [[ "$variant" == number_time ]] && attempt=2
+    one_eligible 4 2
+    run_step setup "GITHUB_RUN_ATTEMPT=$attempt"
+    case "$variant" in
+      html) echo '<html><body>Service Unavailable</body></html>' > "$STUB_DIR/run_artifacts.json" ;;
+      array) echo '[]' > "$STUB_DIR/run_artifacts.json" ;;
+      number_time)
+        mkdir -p "$STUB_DIR/attempts"
+        echo '{"id": 9000, "run_attempt": 2, "run_started_at": "2026-09-29T09:58:00Z"}' > "$STUB_DIR/attempts/2.json"
+        jq -n --arg name "$ARTIFACT" '{total_count: 1, artifacts: [{id: 607, name: $name, expired: false, created_at: 5}]}' \
+          > "$STUB_DIR/run_artifacts.json"
+        ;;
+    esac
+    run_step teardown "GITHUB_RUN_ATTEMPT=$attempt"
+    check "$variant: teardown succeeds" eq "$?" 0
+    check "$variant: one warning about the check" eq "$(collision_check_warnings)" 1
+    check "$variant: no warning about the pool" eq "$(collision_warnings)" 0
+    check "$variant: verdict" eq "$(jqf '.verdict' auto_whitelist_verdict.json)" learning
+    check "$variant: upload requested" file_has "$CASE_DIR/github_env" "AUTO_WHITELIST_UPLOAD=true"
+  done
+  finish_case pool_collision_unreadable_listing_is_a_warning
+}
+
+# The teardown step hands the check the action's token: without GH_TOKEN, gh
+# answers nothing in a job and every auto-whitelist teardown would warn that
+# it could not check.
+scenario_teardown_step_has_the_token() {
+  begin teardown_step_has_the_token
+  check "the teardown step sets GH_TOKEN from the token input" \
+    eq "$(step_block "Check and learn the auto-whitelist" | grep -cxF "        GH_TOKEN: \${{ inputs.token }}")" 1
+  finish_case teardown_step_has_the_token
+}
+
+# ---------------------------------------------------------------------------
+# The lifecycle test's orchestrator (tests/test_auto_whitelist_feature.sh),
+# against a stub gh. Dispatching iteration I makes a run whose artifact,
+# under the pool the dispatch named, holds the verdict scripted for I
+# (orch/I.json; orch/I.conclusion, success by default). What the iterations
+# themselves do on a runner is not simulated.
+# ---------------------------------------------------------------------------
+
+make_orchestrator_stubs() {
+  cat > "$CASE_DIR/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+d="$STUB_DIR"
+echo "gh $*" >> "$d/calls.log"
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "api --paginate")
+    if [[ -f "$d/list_fails" ]]; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi
+    # The artifacts of one name, as the API lists them: pool_ids/<name, any
+    # "/" as "_"> (one id per line), and the dispatched runs that uploaded it (one artifact
+    # each, its id the run's). The name is read from the query as GitHub
+    # reads it: up to the next "&" or "#", then decoded. With other_names,
+    # the answer also holds an artifact of another name (id 999), as a query
+    # that did not filter on the name would.
+    name="${3#*name=}"
+    name="${name%%&*}"
+    name="${name%%#*}"
+    name=$(printf '%b' "${name//%/\\x}")
+    {
+      cat "$d/pool_ids/${name//\//_}" 2>/dev/null
+      for f in "$d"/dispatched_*; do
+        [[ -f "$f" ]] || continue
+        read -r iteration pool < "$f"
+        if [[ "$pool-linux-x64" == "$name" && -f "$d/orch/$iteration.json" ]]; then echo "${f##*_}"; fi
+      done
+    } | jq -R -s --arg name "$name" --argjson other "$([[ -f "$d/other_names" ]] && echo true || echo false)" \
+      '[split("\n")[] | select(. != "") | {id: tonumber, name: $name}]
+       + (if $other then [{id: 999, name: ($name + "-2")}] else [] end) | {total_count: length, artifacts: .}'
+    exit 0
+    ;;
+  "api -X")
+    echo "${4##*/}" >> "$d/deleted.log"
+    exit 0
+    ;;
+  "run list")
+    cat "$d/latest_run" 2>/dev/null
+    exit 0
+    ;;
+  "workflow run")
+    iteration=""
+    pool=""
+    for a in "$@"; do
+      case "$a" in
+        iteration=*) iteration="${a#iteration=}" ;;
+        pool=*) pool="${a#pool=}" ;;
+      esac
+    done
+    id=$(($(cat "$d/latest_run" 2>/dev/null || echo 100) + 1))
+    echo "$id" > "$d/latest_run"
+    echo "$iteration $pool" > "$d/dispatched_$id"
+    echo "$iteration $pool" >> "$d/dispatched.log"
+    exit 0
+    ;;
+  "run view")
+    read -r iteration pool < "$d/dispatched_$3"
+    case "$*" in
+      *"--json status"*) echo completed ;;
+      *"--json conclusion"*) cat "$d/orch/$iteration.conclusion" 2>/dev/null || echo success ;;
+    esac
+    exit 0
+    ;;
+  "run download")
+    id="$3"
+    shift 3
+    name=""
+    dir=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --name) name="$2"; shift 2 ;;
+        --dir) dir="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    read -r iteration pool < "$d/dispatched_$id"
+    if [[ "$name" != "$pool-linux-x64" || ! -f "$d/orch/$iteration.json" ]]; then
+      echo "no artifact named $name in run $id" >&2
+      exit 1
+    fi
+    mkdir -p "$dir"
+    cp "$d/orch/$iteration.json" "$dir/auto_whitelist_verdict.json"
+    exit 0
+    ;;
+esac
+echo "unexpected gh $*" >&2
+exit 2
+STUB
+  cat > "$CASE_DIR/bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+  chmod +x "$CASE_DIR/bin/gh" "$CASE_DIR/bin/sleep"
+  mkdir -p "$STUB_DIR/orch" "$STUB_DIR/pool_ids"
+}
+
+# orch_iteration I START_MODE START_REASON VERDICT NEXT_MODE [NON_CONFORMING]
+# [SAVED_ITERATION]: the verdict iteration I's artifact holds.
+orch_iteration() {
+  jq -n --argjson i "${7:-$1}" --arg start_mode "$2" --arg start_reason "$3" --arg verdict "$4" \
+    --arg next_mode "$5" --argjson non_conforming "${6:-[]}" \
+    '{start_mode: $start_mode, start_reason: $start_reason, verdict: $verdict, evaluated: 5,
+      non_conforming: $non_conforming, added: [], iteration: $i,
+      stable_count: (if $start_reason == "stable" then 2 else 0 end), next_mode: $next_mode,
+      next_reason: (if $next_mode == "enforcing" then "max_iterations" else "learning" end),
+      endpoints: 10}' > "$STUB_DIR/orch/$1.json"
+}
+
+# run_orchestrator RUN_ID ATTEMPT: the orchestrator as the runner workflow
+# runs it, in run RUN_ID, attempt ATTEMPT.
+run_orchestrator() {
+  env PATH="$CASE_DIR/bin:$PATH" STUB_DIR="$STUB_DIR" GITHUB_REPOSITORY="$REPO" GITHUB_REF_NAME="$BRANCH" \
+    GITHUB_RUN_ID="$1" GITHUB_RUN_ATTEMPT="$2" GITHUB_STEP_SUMMARY="$CASE_DIR/summary.md" \
+    AW_TEST_RESULTS_DIR="$CASE_DIR/results" bash "$ROOT/tests/test_auto_whitelist_feature.sh" > "$CASE_DIR/orchestrator.out" 2>&1
+}
+
+GIST_ROW='{"protocol": "TCP", "dst_domain": "gist.githubusercontent.com", "dst_ip": "185.199.110.133", "dst_port": 443, "process": "curl", "as_number": 54113, "as_owner": "FASTLY"}'
+BLOB_ROW='{"protocol": "TCP", "dst_domain": "productionresultssa01.blob.core.windows.net", "dst_ip": "20.60.1.1", "dst_port": 443, "process": "Runner.Worker", "as_number": 8075, "as_owner": "MICROSOFT-CORP-MSN-AS-BLOCK"}'
+DNS_ROW='{"protocol": "UDP", "dst_ip": "1.1.1.1", "dst_port": 53, "as_number": 13335, "as_owner": "CLOUDFLARENET"}'
+
+# Table rows of the summary that name the gist.
+summary_gist_rows() { grep -c '^| .*gist\.githubusercontent\.com' "$CASE_DIR/summary.md"; }
+summary_iteration_rows() { grep -c '^| [0-9][0-9]* | \[' "$CASE_DIR/summary.md"; }
+
+# Each run of the orchestrator passes every iteration a pool of its own,
+# named after the run and its attempt, and reads the iterations' records
+# from that pool only: an iteration that outlives a cancelled run writes a
+# pool no later run reads. The feature workflow hands the pool to the action.
+# The pool names earlier versions shared are cleaned first, and this run's
+# pool after it passed.
+scenario_lifecycle_pool_per_run() {
+  begin lifecycle_pool_per_run
+  local feature="$ROOT/.github/workflows/test_auto_whitelist_feature.yml" pool
+  check "the feature workflow takes a pool" eq "$(grep -cE '^      pool:$' "$feature")" 1
+  check "and hands it to the action" eq "$(grep -cF "auto_whitelist_artifact_name: \${{ inputs.pool || format('test-auto-whitelist-feature-{0}', github.ref_name) }}" "$feature")" 1
+
+  make_orchestrator_stubs
+  pool="test-auto-whitelist-feature-$BRANCH-777-2"
+  orch_iteration 1 learning first_run learning learning
+  orch_iteration 2 learning learning learning enforcing
+  orch_iteration 3 enforcing max_iterations violation enforcing "[$GIST_ROW]"
+  echo 21 > "$STUB_DIR/pool_ids/test-auto-whitelist-feature-$BRANCH-linux-x64"
+  run_orchestrator 777 2
+  check "the test passes" eq "$?" 0
+  check "three iterations dispatched" eq "$(grep -c . "$STUB_DIR/dispatched.log")" 3
+  check "each with this run's pool" eq "$(grep -cx "[0-9] $pool" "$STUB_DIR/dispatched.log")" 3
+  check "the records are read from this run's pool" eq "$(grep -c "run download .* --name $pool-linux-x64 " "$STUB_DIR/calls.log")" 3
+  check "the shared pool's artifact is deleted first" eq "$(sed -n 1p "$STUB_DIR/deleted.log")" 21
+  check "this run's pool after the pass" eq "$(sed -n '2,$p' "$STUB_DIR/deleted.log" | tr '\n' ' ')" "101 102 103 "
+
+  new_case lifecycle_pool_per_run-attempt-1
+  make_orchestrator_stubs
+  orch_iteration 1 learning first_run learning enforcing
+  orch_iteration 2 enforcing max_iterations violation enforcing "[$GIST_ROW]"
+  run_orchestrator 777 1
+  check "attempt 1: the test passes" eq "$?" 0
+  check "attempt 1: a pool of its own" eq "$(grep -cx "[0-9] test-auto-whitelist-feature-$BRANCH-777-1" "$STUB_DIR/dispatched.log")" 2
+
+  new_case lifecycle_pool_per_run-other-run
+  make_orchestrator_stubs
+  orch_iteration 1 learning first_run learning enforcing
+  orch_iteration 2 enforcing max_iterations violation enforcing "[$GIST_ROW]"
+  run_orchestrator 778 1
+  check "another run: a pool of its own" eq "$(grep -cx "[0-9] test-auto-whitelist-feature-$BRANCH-778-1" "$STUB_DIR/dispatched.log")" 2
+  finish_case lifecycle_pool_per_run
+}
+
+# The job summary: the iterations, why the enforcing run enforced (stable or
+# max_iterations), and the sessions outside the whitelist in that run other
+# than the gist fetch. It reports; the test's result is decided by the same
+# assertions as before.
+scenario_lifecycle_summary_reports_enforcement() {
+  begin lifecycle_summary_reports_enforcement
+  make_orchestrator_stubs
+  orch_iteration 1 learning first_run learning learning
+  orch_iteration 2 learning learning learning enforcing
+  orch_iteration 3 enforcing max_iterations violation enforcing "[$GIST_ROW, $BLOB_ROW, $DNS_ROW]"
+  run_orchestrator 777 1
+  check "max_iterations: the test passes" eq "$?" 0
+  check "max_iterations: passed" file_has_text "$CASE_DIR/summary.md" "### Auto-whitelist lifecycle: passed"
+  check "max_iterations: one row per iteration" eq "$(summary_iteration_rows)" 3
+  check "max_iterations: why it enforced" file_has_text "$CASE_DIR/summary.md" \
+    "Enforcement started: **max_iterations: the learning budget ran out before the whitelist settled**."
+  check "max_iterations: how many others" file_has_text "$CASE_DIR/summary.md" \
+    "Outside the whitelist in the enforcing run, other than the gist fetch: **2**."
+  check "max_iterations: a named one" file_has_text "$CASE_DIR/summary.md" \
+    "| TCP | productionresultssa01.blob.core.windows.net | 20.60.1.1:443 | Runner.Worker | AS8075 MICROSOFT-CORP-MSN-AS-BLOCK |"
+  check "max_iterations: an unnamed one" file_has_text "$CASE_DIR/summary.md" "| UDP | (no name) | 1.1.1.1:53 | ? | AS13335 CLOUDFLARENET |"
+  check "max_iterations: not the gist" eq "$(summary_gist_rows)" 0
+  check "max_iterations: the log says it too" file_has_text "$CASE_DIR/orchestrator.out" \
+    "Outside the whitelist in the enforcing run, other than the gist fetch: 2"
+
+  new_case lifecycle_summary_reports_enforcement-stable
+  make_orchestrator_stubs
+  orch_iteration 1 learning first_run learning learning
+  orch_iteration 2 learning learning learning enforcing
+  orch_iteration 3 enforcing stable violation enforcing "[$GIST_ROW]"
+  run_orchestrator 777 1
+  check "stable: the test passes" eq "$?" 0
+  check "stable: why it enforced" file_has_text "$CASE_DIR/summary.md" \
+    "Enforcement started: **stable: 2 consecutive learning runs saw nothing new**."
+  check "stable: no other session" file_has_text "$CASE_DIR/summary.md" \
+    "Outside the whitelist in the enforcing run, other than the gist fetch: none."
+
+  # Many other sessions: the first 50 rows, and the rest counted.
+  new_case lifecycle_summary_reports_enforcement-many
+  make_orchestrator_stubs
+  orch_iteration 1 learning first_run learning enforcing
+  orch_iteration 2 enforcing max_iterations violation enforcing \
+    "$(jq -nc --argjson gist "$GIST_ROW" '[$gist] + [range(60) | {protocol: "TCP", dst_domain: "h\(.).example.com", dst_ip: "192.0.2.1", dst_port: 443}]')"
+  run_orchestrator 777 1
+  check "many: the test passes" eq "$?" 0
+  check "many: the count" file_has_text "$CASE_DIR/summary.md" "other than the gist fetch: **60**."
+  check "many: 50 rows" eq "$(grep -c '^| TCP | h[0-9]*\.example\.com' "$CASE_DIR/summary.md")" 50
+  check "many: the rest counted" file_has_text "$CASE_DIR/summary.md" "... and 10 more"
+  finish_case lifecycle_summary_reports_enforcement
+}
+
+# The assertions are those of before; a failed test reports why in the
+# summary, with the enforcing run's other sessions when it had one.
+scenario_lifecycle_assertions_unchanged() {
+  begin lifecycle_assertions_unchanged
+  # The enforcing iteration failed its own assertions (the gist fetch not
+  # reported): the test fails, and the summary still lists that run's
+  # sessions.
+  make_orchestrator_stubs
+  orch_iteration 1 learning first_run learning enforcing
+  orch_iteration 2 enforcing max_iterations violation enforcing "[$BLOB_ROW]"
+  echo failure > "$STUB_DIR/orch/2.conclusion"
+  run_orchestrator 777 1
+  check "a failed iteration: the test fails" eq "$?" 1
+  check "a failed iteration: it says so" file_has_text "$CASE_DIR/orchestrator.out" "Iteration 2 failed its own assertions (run 102)"
+  check "a failed iteration: FAILED" file_has_text "$CASE_DIR/summary.md" "### Auto-whitelist lifecycle: FAILED"
+  check "a failed iteration: with the reason" file_has_text "$CASE_DIR/summary.md" "Iteration 2 failed its own assertions (run 102)"
+  check "a failed iteration: its other sessions" file_has_text "$CASE_DIR/summary.md" "other than the gist fetch: **1**."
+
+  # A state fed from elsewhere (the record says another iteration).
+  new_case lifecycle_assertions_unchanged-chain
+  make_orchestrator_stubs
+  orch_iteration 1 learning first_run learning learning "[]" 2
+  run_orchestrator 777 1
+  check "a broken chain: the test fails" eq "$?" 1
+  check "a broken chain: it says so" file_has_text "$CASE_DIR/summary.md" \
+    "Iteration 1: the saved state says iteration 2; the state chain was broken or fed from elsewhere"
+  check "a broken chain: no enforcing run is reported" file_lacks "$CASE_DIR/summary.md" "Enforcement started"
+
+  # A mode other than the one saved for it.
+  new_case lifecycle_assertions_unchanged-mode
+  make_orchestrator_stubs
+  orch_iteration 1 learning first_run learning learning
+  orch_iteration 2 enforcing max_iterations violation enforcing "[$GIST_ROW]"
+  run_orchestrator 777 1
+  check "a mode not saved: the test fails" eq "$?" 1
+  check "a mode not saved: it says so" file_has_text "$CASE_DIR/orchestrator.out" \
+    "Iteration 2 started enforcing, but iteration 1 saved learning for it"
+
+  # No enforcing run within the budget.
+  new_case lifecycle_assertions_unchanged-budget
+  make_orchestrator_stubs
+  local i
+  for i in 1 2 3 4 5 6 7 8 9; do orch_iteration "$i" learning learning learning learning; done
+  run_orchestrator 777 1
+  check "no enforcing run: the test fails" eq "$?" 1
+  check "no enforcing run: it says so" file_has_text "$CASE_DIR/summary.md" "No enforcing iteration within 9 runs"
+  check "no enforcing run: nine rows" eq "$(summary_iteration_rows)" 9
+  check "no enforcing run: the pool is kept" no_file "$STUB_DIR/deleted.log"
+  finish_case lifecycle_assertions_unchanged
+}
+
+# The summary reports and decides nothing: when it cannot be written (the
+# summary path is a directory), a test that passed still passes and one that
+# failed still fails, with the same exit status.
+scenario_lifecycle_summary_cannot_change_the_result() {
+  begin lifecycle_summary_cannot_change_the_result
+  make_orchestrator_stubs
+  mkdir -p "$CASE_DIR/summary.md"
+  orch_iteration 1 learning first_run learning enforcing
+  orch_iteration 2 enforcing max_iterations violation enforcing "[$GIST_ROW, $BLOB_ROW]"
+  run_orchestrator 777 1
+  check "unwritable summary, a pass: the test passes" eq "$?" 0
+  check "unwritable summary, a pass: it says so" file_has_text "$CASE_DIR/orchestrator.out" "TEST PASSED"
+
+  new_case lifecycle_summary_cannot_change_the_result-failed
+  make_orchestrator_stubs
+  mkdir -p "$CASE_DIR/summary.md"
+  orch_iteration 1 learning first_run learning enforcing
+  orch_iteration 2 enforcing max_iterations violation enforcing "[$BLOB_ROW]"
+  echo failure > "$STUB_DIR/orch/2.conclusion"
+  run_orchestrator 777 1
+  check "unwritable summary, a failure: the test fails" eq "$?" 1
+  check "unwritable summary, a failure: it says why" file_has_text "$CASE_DIR/orchestrator.out" "Iteration 2 failed its own assertions (run 102)"
+  finish_case lifecycle_summary_cannot_change_the_result
+}
+
+# The orchestrator reads and deletes artifacts by their exact name: the name
+# is encoded in the query (a "#" or "&" of a branch name would cut or extend
+# it), and an artifact of another name in the answer is left alone. The pool
+# it passes holds only the characters the feature workflow accepts.
+scenario_lifecycle_names_are_exact() {
+  begin lifecycle_names_are_exact
+  local BRANCH='fix#1&b/x' pool legacy
+  pool="test-auto-whitelist-feature-fix-1-b-x-778-1"
+  legacy="test-auto-whitelist-feature-fix#1&b/x-linux-x64"
+  make_orchestrator_stubs
+  touch "$STUB_DIR/other_names"
+  orch_iteration 1 learning first_run learning enforcing
+  orch_iteration 2 enforcing max_iterations violation enforcing "[$GIST_ROW]"
+  echo 31 > "$STUB_DIR/pool_ids/${legacy//\//_}"
+  run_orchestrator 778 1
+  check "the test passes" eq "$?" 0
+  check "the pool holds only letters, digits, '.', '_' and '-'" eq "$(grep -cx "[0-9] $pool" "$STUB_DIR/dispatched.log")" 2
+  check "the shared pool's name is encoded in the query" file_has_text "$STUB_DIR/calls.log" \
+    "actions/artifacts?name=test-auto-whitelist-feature-fix%231%26b%2Fx-linux-x64&per_page=100"
+  check "no query carries the name as it is" file_lacks "$STUB_DIR/calls.log" "name=test-auto-whitelist-feature-fix#"
+  check "the shared pool's artifact is deleted" eq "$(sed -n 1p "$STUB_DIR/deleted.log")" 31
+  check "this run's artifacts are deleted after the pass" eq "$(sed -n '2,$p' "$STUB_DIR/deleted.log" | tr '\n' ' ')" "101 102 "
+  check "an artifact of another name is never deleted" file_lacks "$STUB_DIR/deleted.log" "^999$"
+  finish_case lifecycle_names_are_exact
+}
+
+# A listing of the artifacts the API refuses stops the test before anything
+# is dispatched: the cleanup is not skipped in silence.
+scenario_lifecycle_listing_error_stops_the_test() {
+  begin lifecycle_listing_error_stops_the_test
+  make_orchestrator_stubs
+  touch "$STUB_DIR/list_fails"
+  orch_iteration 1 learning first_run learning enforcing
+  run_orchestrator 779 1
+  check "the test fails" eq "$?" 1
+  check "it says why" file_has_text "$CASE_DIR/orchestrator.out" "Could not list artifacts named"
+  check "nothing is dispatched" no_file "$STUB_DIR/dispatched.log"
+  finish_case lifecycle_listing_error_stops_the_test
+}
+
+# workflow_step_body FILE NAME: the script of the step NAME of a workflow's
+# job, as the runner gets it (without its indentation).
+workflow_step_body() {
+  awk -v name="$2" '
+    { line = $0; sub(/\r$/, "", line) }
+    line ~ /^      - name: / { if (inside) exit; inside = (line == "      - name: " name); next }
+    inside && body && line ~ /[^[:space:]]/ && line !~ /^          / { exit }
+    inside && body { sub(/^          /, "", line); print line }
+    inside && line ~ /^        run: \|$/ { body = 1 }
+  ' "$1"
+}
+
+# The feature workflow takes a pool of letters, digits, ".", "_" and "-"
+# only, or none, and checks it before any step reads it.
+scenario_feature_workflow_checks_the_pool() {
+  begin feature_workflow_checks_the_pool
+  local feature="$ROOT/.github/workflows/test_auto_whitelist_feature.yml" pool rc
+  workflow_step_body "$feature" "Check the pool input" > "$CASE_DIR/check_pool.sh"
+  check "the step has a body" between "$(grep -c . "$CASE_DIR/check_pool.sh")" 3 20
+  check "it is the job's first step" eq "$(grep -m1 -E '^      - name: ' "$feature")" "      - name: Check the pool input"
+  check "it reads the input" eq "$(grep -cF "          POOL: \${{ inputs.pool }}" "$feature")" 1
+  for pool in "" "test-auto-whitelist-feature-main-777-2" "test-auto-whitelist-feature-fix-1-b-x-local-20261208120000-1"; do
+    env POOL="$pool" bash "$CASE_DIR/check_pool.sh" > "$CASE_DIR/check_pool.out" 2>&1
+    rc=$?
+    check "'$pool' is accepted" eq "$rc" 0
+  done
+  for pool in "a/b" "a b" "a#b" 'a;b' "\$(id)" "a"$'\n'"b" "a"$'\n' "::warning::x"; do
+    env POOL="$pool" bash "$CASE_DIR/check_pool.sh" > "$CASE_DIR/check_pool.out" 2>&1
+    rc=$?
+    check "'${pool//$'\n'/\\n}' is refused" eq "$rc" 1
+    check "'${pool//$'\n'/\\n}' is refused with one error line" eq "$(grep -c . "$CASE_DIR/check_pool.out")" 1
+    check "'${pool//$'\n'/\\n}': the error does not repeat the value" file_has_text "$CASE_DIR/check_pool.out" \
+      "::error::The pool input may hold only letters, digits, '.', '_' and '-'."
+  done
+  finish_case feature_workflow_checks_the_pool
+}
+
+# The feature workflow's scripts take no ${{ }} expression: the inputs, the
+# branch and the step results reach them through the step's env. The job's
+# name keeps its expression (a display name, not a script, and the env
+# context is not available there).
+scenario_feature_workflow_runs_take_no_inline_expressions() {
+  begin feature_workflow_runs_take_no_inline_expressions
+  local feature="$ROOT/.github/workflows/test_auto_whitelist_feature.yml"
+  check "the scripts take no expression" eq "$(awk '
+    { line = $0; sub(/\r$/, "", line) }
+    inrun { match(line, /^ */); if (line ~ /[^[:space:]]/ && RLENGTH <= ind) inrun = 0 }
+    inrun && index(line, "${{") { n++ }
+    line ~ /^ *run: [|>]-?$/ { match(line, /^ */); ind = RLENGTH; inrun = 1; next }
+    line ~ /^ *run: / && index(line, "${{") { n++ }
+    END { print n + 0 }
+  ' "$feature")" 0
+  check "the scripts are found" eq "$(grep -cE '^ +run: \|$' "$feature")" 6
+  check "the iteration reaches two steps through env" eq "$(grep -cF "ITERATION: \${{ inputs.iteration }}" "$feature")" 2
+  check "the branch through env" eq "$(grep -cF "BRANCH: \${{ github.ref_name }}" "$feature")" 1
+  check "the mode through env" eq "$(grep -cF "MODE: \${{ steps.mode.outputs.mode }}" "$feature")" 1
+  check "the dump outcome through env" eq "$(grep -cF "DUMP_OUTCOME: \${{ steps.dump_sessions.outcome }}" "$feature")" 1
+  workflow_step_body "$feature" '"Show iteration info"' > "$CASE_DIR/show_info.sh"
+  env ITERATION=3 BRANCH=fix-1 RUN_ID=777 POOL=p bash "$CASE_DIR/show_info.sh" > "$CASE_DIR/show_info.out" 2>&1
+  check "the info step shows the iteration" file_has_text "$CASE_DIR/show_info.out" "  AUTO-WHITELIST TEST - ITERATION 3"
+  check "and the branch" file_has_text "$CASE_DIR/show_info.out" "  Branch: fix-1"
+  check "and the run" file_has_text "$CASE_DIR/show_info.out" "  Run ID: 777"
+  check "the traffic step reads the iteration from env" eq "$(workflow_step_body "$feature" '"Generate test traffic"' | grep -cxF "iteration=\"\$ITERATION\"")" 1
+  workflow_step_body "$feature" '"Assert iteration outcome"' > "$CASE_DIR/assert.sh"
+  check "the assertion reads the mode from env" eq "$(grep -cxF "mode=\"\$MODE\"" "$CASE_DIR/assert.sh")" 1
+  check "and the dump outcome" eq "$(grep -cxF "dump_outcome=\"\$DUMP_OUTCOME\"" "$CASE_DIR/assert.sh")" 1
+  finish_case feature_workflow_runs_take_no_inline_expressions
+}
+
 # A success the script cannot read whole certifies nothing: without a number
 # in "evaluated", or without an array in "non_conforming", the job fails as
 # on a refusal, with or without "checked_until". So does a learning call
@@ -1610,6 +4245,141 @@ scenario_learning_call_additions_meet_the_threshold() {
     check "$threshold %: stable count $stable" eq "$(jqf '.stable_count' auto_whitelist_state.json)" "$stable"
   done
   finish_case learning_call_additions_meet_the_threshold
+}
+
+# A learning run whose learned whitelist no longer allows an endpoint of the
+# stored one is not stable, though the check saw nothing new and the learning
+# call added nothing: the runs counted before it were counted on a whitelist
+# that allowed the endpoint.
+scenario_learning_run_that_removed_is_not_stable() {
+  begin learning_run_that_removed_is_not_stable
+  one_eligible 4 2
+  run_step setup
+  echo '["raw.githubusercontent.com"]' > "$STUB_DIR/augment_remove.json"
+  run_step teardown
+  check "teardown succeeds" eq "$?" 0
+  check "the check saw nothing new" eq "$(jqf '.non_conforming | length' auto_whitelist_verdict.json)" 0
+  check "the learning call added nothing" eq "$(jqf '.added | length' auto_whitelist_verdict.json)" 0
+  check "one stored endpoint removed" eq "$(jqf '.removed_count' auto_whitelist_verdict.json)" 1
+  check "the run is not stable" eq "$(jqf '.run_stable' auto_whitelist_verdict.json)" false
+  check "the count restarts" eq "$(jqf '"\(.stable_count)/\(.mode)/\(.last_removed_count)"' auto_whitelist_state.json)" "0/learning/1"
+  check "the learned whitelist is kept" eq "$(jqf '[.whitelists[0].endpoints[].domain] | join(",")' auto_whitelist.json)" "api.github.com"
+  check "logged" file_has "$CASE_DIR/teardown.out" "no longer allows: 1. This run is not counted as stable."
+  finish_case learning_run_that_removed_is_not_stable
+}
+
+# The threshold weighs what a run added, never what it removed: a run that
+# adds one endpoint of two (50 %) under a 50 % threshold is stable, and is not
+# when it also removed one.
+scenario_removal_is_not_weighed_against_the_threshold() {
+  begin removal_is_not_weighed_against_the_threshold
+  local variant remove expected stable removed
+  for variant in "none true 3 0" "raw.githubusercontent.com false 0 1"; do
+    read -r remove expected stable removed <<< "$variant"
+    new_case "removal_is_not_weighed_against_the_threshold-$remove"
+    one_eligible 4 2
+    run_step setup "AW_THRESHOLD=50"
+    echo '[{"domain": "late.example.com", "port": 443, "protocol": "TCP"}]' > "$STUB_DIR/augment_added.json"
+    if [[ "$remove" != "none" ]]; then
+      jq -n --arg r "$remove" '[$r]' > "$STUB_DIR/augment_remove.json"
+    fi
+    run_step teardown
+    check "$remove: teardown succeeds" eq "$?" 0
+    check "$remove: removed $removed" eq "$(jqf '.removed_count' auto_whitelist_verdict.json)" "$removed"
+    check "$remove: stable is $expected" eq "$(jqf '.run_stable' auto_whitelist_verdict.json)" "$expected"
+    check "$remove: stable count $stable" eq "$(jqf '.stable_count' auto_whitelist_state.json)" "$stable"
+  done
+  finish_case removal_is_not_weighed_against_the_threshold
+}
+
+# A learned whitelist that only widens what the stored one allowed (another
+# port on a stored name, a stored name taken into a family, another address,
+# a family's span widened, a digit family taken into a `<chars>` one) removes
+# nothing: the run is counted as before. One that narrows an endpoint (a port,
+# the protocol, a process binding, a family too narrow for the name, a lost
+# address, unresolved_only set, another network, an address in place of a
+# network, a name of two labels under a one-label family, a family's span
+# narrowed, a `<chars>` family in digits) removes it. A row's sixth field,
+# when present, is the stored list's endpoints in place of the default two.
+scenario_learning_run_that_only_widens_removes_nothing() {
+  begin learning_run_that_only_widens_removes_nothing
+  local variant case_name replace expected stable removed stored
+  while IFS='|' read -r case_name replace expected stable removed stored; do
+    new_case "learning_run_that_only_widens_removes_nothing-$case_name"
+    add_artifact 501 8001 "2026-09-28T10:00:00Z" "$BRANCH" false
+    add_run 8001 workflow_dispatch "$WORKFLOW" "$BRANCH"
+    add_download 8001 4 2 2 api.github.com productionresultssa19.blob.core.windows.net
+    if [[ -n "$stored" ]]; then
+      jq --argjson stored "$stored" '.whitelists[0].endpoints = $stored' "$STUB_DIR/downloads/8001/$ARTIFACT/auto_whitelist.json" > "$STUB_DIR/wl.tmp"
+    else
+      jq '.whitelists[0].endpoints[1].ip = "192.0.2.19"' "$STUB_DIR/downloads/8001/$ARTIFACT/auto_whitelist.json" > "$STUB_DIR/wl.tmp"
+    fi
+    mv "$STUB_DIR/wl.tmp" "$STUB_DIR/downloads/8001/$ARTIFACT/auto_whitelist.json"
+    run_step setup
+    printf '%s\n' "$replace" > "$STUB_DIR/augment_replace.json"
+    run_step teardown
+    check "$case_name: teardown succeeds" eq "$?" 0
+    check "$case_name: removed $removed" eq "$(jqf '.removed_count' auto_whitelist_verdict.json)" "$removed"
+    check "$case_name: stable is $expected" eq "$(jqf '.run_stable' auto_whitelist_verdict.json)" "$expected"
+    check "$case_name: stable count $stable" eq "$(jqf '.stable_count' auto_whitelist_state.json)" "$stable"
+  done <<'CASES'
+widened|[{"domain":"api.github.com","ports":[80,443],"protocol":"TCP"},{"domain":"productionresultssa<digits:1-2>.blob.core.windows.net","port":443,"protocol":"TCP","ips":["192.0.2.19","192.0.2.20"],"description":"Learned family"}]|true|3|0
+port_narrowed|[{"domain":"api.github.com","port":80,"protocol":"TCP"},{"domain":"productionresultssa19.blob.core.windows.net","port":443,"protocol":"TCP","ip":"192.0.2.19"}]|false|0|1
+protocol_changed|[{"domain":"api.github.com","port":443,"protocol":"UDP"},{"domain":"productionresultssa19.blob.core.windows.net","port":443,"protocol":"TCP","ip":"192.0.2.19"}]|false|0|1
+process_bound|[{"domain":"api.github.com","port":443,"protocol":"TCP","process":"curl"},{"domain":"productionresultssa19.blob.core.windows.net","port":443,"protocol":"TCP","ip":"192.0.2.19"}]|false|0|1
+family_too_narrow|[{"domain":"api.github.com","port":443,"protocol":"TCP"},{"domain":"productionresultssa<digits:1-1>.blob.core.windows.net","port":443,"protocol":"TCP","ip":"192.0.2.19"}]|false|0|1
+address_lost|[{"domain":"api.github.com","port":443,"protocol":"TCP"},{"domain":"productionresultssa<digits:1-2>.blob.core.windows.net","port":443,"protocol":"TCP"}]|false|0|1
+description_changed|[{"domain":"api.github.com","port":443,"protocol":"TCP","description":"edited"},{"domain":"productionresultssa19.blob.core.windows.net","port":443,"protocol":"TCP","ip":"192.0.2.19","description":"edited"}]|true|3|0
+network_unchanged|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US"}]|true|3|0|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US"}]
+network_owner_case|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"example-hosting","as_country":"us"}]|true|3|0|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US"}]
+network_widened_ports|[{"ports":[443,8443],"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US"}]|true|3|0|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US"}]
+network_as_number_changed|[{"port":443,"protocol":"TCP","as_number":64511,"as_owner":"EXAMPLE-HOSTING","as_country":"US"}]|false|0|1|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US"}]
+network_owner_changed|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"OTHER-HOSTING","as_country":"US"}]|false|0|1|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US"}]
+network_country_changed|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"FR"}]|false|0|1|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US"}]
+network_to_an_address|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US","ip":"198.51.100.9"}]|false|0|1|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US"}]
+network_unresolved_only_set|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US","unresolved_only":true}]|false|0|1|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US"}]
+unresolved_only_kept|[{"ports":[443,8443],"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US","unresolved_only":true}]|true|3|0|[{"port":443,"protocol":"TCP","as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US","unresolved_only":true}]
+chars_takes_a_label|[{"domain":"node-<chars>.example.com","port":443,"protocol":"TCP"}]|true|3|0|[{"domain":"node-a1.example.com","port":443,"protocol":"TCP"}]
+chars_does_not_cross_a_dot|[{"domain":"node-<chars>.example.com","port":443,"protocol":"TCP"}]|false|0|1|[{"domain":"node-a.b.example.com","port":443,"protocol":"TCP"}]
+chars_family_regrown|[{"domain":"backend-<chars>-prod.example.com","port":443,"protocol":"TCP"}]|true|3|0|[{"domain":"backend-<chars>e-prod.example.com","port":443,"protocol":"TCP"}]
+chars_family_one_label_deeper|[{"domain":"node-<chars>.example.com","port":443,"protocol":"TCP"}]|false|0|1|[{"domain":"node-<chars>.a.example.com","port":443,"protocol":"TCP"}]
+digit_span_widened|[{"domain":"store<digits:1-3>.example.com","port":443,"protocol":"TCP"}]|true|3|0|[{"domain":"store<digits:1-2>.example.com","port":443,"protocol":"TCP"}]
+digit_span_narrowed|[{"domain":"store<digits:1-2>.example.com","port":443,"protocol":"TCP"}]|false|0|1|[{"domain":"store<digits:1-3>.example.com","port":443,"protocol":"TCP"}]
+digits_to_chars|[{"domain":"results<chars>.example.com","port":443,"protocol":"TCP"}]|true|3|0|[{"domain":"results<digits:1-2>.example.com","port":443,"protocol":"TCP"}]
+chars_to_digits|[{"domain":"results<digits:1-2>.example.com","port":443,"protocol":"TCP"}]|false|0|1|[{"domain":"results<chars>.example.com","port":443,"protocol":"TCP"}]
+CASES
+  finish_case learning_run_that_only_widens_removes_nothing
+}
+
+# Review: an entry for a network (no name, no address) allows every address
+# in it. The learner's factorizing merges it with an address entry learned in
+# the same network on another port (its key holds the AS fields, not whether
+# the entry holds addresses), and the merged entry allows that address only:
+# the stored entry is narrowed, and the run must not count as stable. The
+# unchanged row is the control.
+scenario_review_hf_network_entry_narrowed_to_an_address_removes() {
+  begin review_hf_network_entry_narrowed_to_an_address_removes
+  local case_name replace expected stable removed
+  while IFS='|' read -r case_name replace expected stable removed; do
+    new_case "review_hf_network_entry_narrowed_to_an_address_removes-$case_name"
+    add_artifact 501 8001 "2026-09-28T10:00:00Z" "$BRANCH" false
+    add_run 8001 workflow_dispatch "$WORKFLOW" "$BRANCH"
+    add_download 8001 4 2 2 api.github.com
+    jq '.whitelists[0].endpoints += [{"as_number": 64510, "as_owner": "EXAMPLE-HOSTING", "as_country": "US", "port": 443, "protocol": "TCP"}]' \
+      "$STUB_DIR/downloads/8001/$ARTIFACT/auto_whitelist.json" > "$STUB_DIR/wl.tmp" &&
+      mv "$STUB_DIR/wl.tmp" "$STUB_DIR/downloads/8001/$ARTIFACT/auto_whitelist.json"
+    run_step setup
+    printf '%s\n' "$replace" > "$STUB_DIR/augment_replace.json"
+    run_step teardown
+    check "$case_name: teardown succeeds" eq "$?" 0
+    check "$case_name: removed $removed" eq "$(jqf '.removed_count' auto_whitelist_verdict.json)" "$removed"
+    check "$case_name: stable is $expected" eq "$(jqf '.run_stable' auto_whitelist_verdict.json)" "$expected"
+    check "$case_name: stable count $stable" eq "$(jqf '.stable_count' auto_whitelist_state.json)" "$stable"
+  done <<'CASES'
+unchanged|[{"domain":"api.github.com","port":443,"protocol":"TCP"},{"as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US","port":443,"protocol":"TCP"}]|true|3|0
+narrowed_to_address|[{"domain":"api.github.com","port":443,"protocol":"TCP"},{"as_number":64510,"as_owner":"EXAMPLE-HOSTING","as_country":"US","ports":[443,8443],"ip":"198.51.100.9","protocol":"TCP"}]|false|0|1
+CASES
+  finish_case review_hf_network_entry_narrowed_to_an_address_removes
 }
 
 # "checked_until" is never before the call arrived. A success whose time is
@@ -2004,9 +4774,27 @@ ALL_SCENARIOS=(
   stable_start_promote
   promote_many_exceptions
   stable_start_conforming
+  name_matches_recorded_as_reported
+  name_matches_absent_is_null
+  name_matches_change_no_result
   learning_settles
   learning_new_endpoint_resets
   max_iterations
+  unsettled_keeps_learning_past_max_iterations
+  unsettled_settles_after_max_iterations
+  unsettled_input_is_checked
+  promote_with_each_unsettled_value
+  older_states_and_configs_load
+  unsettled_input_reaches_the_setup
+  names_reach_the_log_as_data
+  unsettled_warning_says_what_the_runs_saw
+  unsettled_record_counts_and_names
+  unsettled_refused_and_unknown_setting
+  recent_runs_travel_in_files
+  every_logged_field_is_data
+  error_texts_reach_the_log_as_data
+  unsettled_warning_reads_uncounted_runs
+  teardown_reads_recent_runs_from_the_config
   selects_only_trusted_artifact
   no_trusted_artifact_starts_new
   pool_name_carries_os_and_arch
@@ -2048,6 +4836,10 @@ ALL_SCENARIOS=(
   success_without_its_counts_is_refused
   learning_run_that_learned_is_not_stable
   learning_call_additions_meet_the_threshold
+  learning_run_that_removed_is_not_stable
+  removal_is_not_weighed_against_the_threshold
+  learning_run_that_only_widens_removes_nothing
+  review_hf_network_entry_narrowed_to_an_address_removes
   time_before_the_call_is_not_trusted
   time_is_compared_to_the_second
   first_run_refused_uploads_nothing
@@ -2066,6 +4858,38 @@ ALL_SCENARIOS=(
   refusal_followed_by_log_text_is_read_from_its_first_line
   success_followed_by_log_text_is_not_a_success
   attack_pattern_gate_reads_before_the_full_reads
+  sessions_gate_takes_the_job_scope
+  sessions_gate_checks_the_whitelist_of_the_job
+  log_filter_neutralizes_commands_only
+  log_filter_writes_the_same_under_mawk
+  log_filter_writes_each_line_at_once
+  posture_output_reaches_the_log_through_the_filter
+  steps_declare_the_inputs_they_read
+  install_state_is_read_by_every_bash
+  findings_and_wait_steps_filter_only_the_log
+  every_posture_command_reaches_the_log_through_the_filter
+  file_events_step_fails_as_the_cli_does
+  named_whitelist_replaced_by_custom_warns
+  named_whitelist_replaced_in_a_later_call_warns
+  check_whitelist_without_a_name_warns_for_learning_runs
+  check_whitelist_without_any_whitelist_warns
+  whitelist_replaced_one_line_never_fails
+  whitelist_steps_have_their_env
+  pool_shared_in_this_run_warns
+  pool_not_shared_is_silent
+  pool_collision_check_error_is_a_warning
+  pool_collision_in_a_rerun_counts_this_attempt
+  pool_collision_reads_the_exact_name_on_every_page
+  pool_collision_unreadable_listing_is_a_warning
+  teardown_step_has_the_token
+  lifecycle_pool_per_run
+  lifecycle_summary_reports_enforcement
+  lifecycle_assertions_unchanged
+  lifecycle_summary_cannot_change_the_result
+  lifecycle_names_are_exact
+  feature_workflow_checks_the_pool
+  feature_workflow_runs_take_no_inline_expressions
+  lifecycle_listing_error_stops_the_test
 )
 
 command -v jq >/dev/null 2>&1 || { echo "jq is required"; exit 2; }
@@ -2075,6 +4899,12 @@ if (($# > 0)); then
 else
   SELECTED=("${ALL_SCENARIOS[@]}")
 fi
+for scenario in "${SELECTED[@]}"; do
+  if ! declare -F "scenario_$scenario" >/dev/null; then
+    echo "no scenario is named '$scenario' (the names are in ALL_SCENARIOS)"
+    exit 2
+  fi
+done
 for scenario in "${SELECTED[@]}"; do
   "scenario_$scenario"
 done

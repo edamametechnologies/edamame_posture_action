@@ -1,5 +1,10 @@
 name: Agent Security Attack Detection Demo
 
+# The posture under test in the run's title: the release pipeline finds the
+# run it dispatched by it. Other runs keep the title GitHub gives them (an
+# empty run-name falls back to it).
+run-name: ${{ inputs.posture_version && format('{0} [posture_version={1}]', github.workflow, inputs.posture_version) || '' }}
+
 # Runs EDAMAME's attack scenario corpus -- the one edamame_posture's release
 # gate runs (tests/security/run_cve_detection.sh, the security job of its
 # tests.yml) -- through this action against the latest released
@@ -58,6 +63,10 @@ on:
           - system
           - setup-python
         default: system
+      posture_version:
+        description: "edamame_posture release the action installs (X.Y.Z; default: the latest published). The release pipeline passes the version it built, still a prerelease"
+        type: string
+        default: ""
   push:
     branches:
       - 'dev'
@@ -80,6 +89,11 @@ env:
   # Empty since 2026-10-20: both former gaps pass on the released 2.1.0
   # (dispatch 39414340080, include_known_gaps).
   KNOWN_DETECTION_GAPS: ""
+  # The posture_version dispatch input, read by the action (its
+  # edamame_posture_version input falls back to it) and by
+  # scripts/posture_release_ref.sh; empty on push and schedule: the latest
+  # published release.
+  EDAMAME_ACTION_POSTURE_VERSION: ${{ inputs.posture_version }}
 
 jobs:
   scenarios:
@@ -92,7 +106,9 @@ jobs:
       skipped: ${{ steps.list.outputs.skipped }}
     steps:
       - name: Checkout edamame_posture_action
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Resolve the edamame_posture ref and its scenario list
         id: list
@@ -163,10 +179,14 @@ jobs:
         run: |
           echo "Scenario        : $SCENARIO"
           echo "edamame_posture : $POSTURE_SECURITY_REF (tests/security/run_cve_detection.sh)"
-          echo "Interpreter     : ${{ inputs.python || 'system' }}"
+          echo "Interpreter     : ${INPUTS_PYTHON}"
+        env:
+          INPUTS_PYTHON: ${{ inputs.python || 'system' }}
 
       - name: Checkout edamame_posture_action
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup EDAMAME Posture with the attack pattern detector
         uses: ./
@@ -189,17 +209,19 @@ jobs:
 
       - name: Set up Python (setup-python)
         if: inputs.python == 'setup-python'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
 
       - name: Choose the triggers' interpreter
         run: |
-          if [[ "${{ inputs.python }}" == "setup-python" ]]; then
+          if [[ "${INPUTS_PYTHON}" == "setup-python" ]]; then
             echo "PYTHON=$(command -v python3)" >> "$GITHUB_ENV"
           else
             echo "PYTHON=/usr/bin/python3" >> "$GITHUB_ENV"
           fi
+        env:
+          INPUTS_PYTHON: ${{ inputs.python }}
 
       - name: Install edamame_cli
         run: |
@@ -279,9 +301,20 @@ jobs:
           fi
           ls -la results/daemon-logs
 
-      - name: Upload detection evidence
+      # The evidence goes through the sanitizer before the upload. A file it
+      # cannot rewrite fails the step, and the evidence is then not uploaded.
+      - name: Sanitize the evidence
+        id: sanitize
         if: always()
-        uses: actions/upload-artifact@v4
+        run: |
+          if [[ -d results ]]; then
+            sudo chown -R "$(id -u):$(id -g)" results
+            bash scripts/print_logs.sh --sanitize results
+          fi
+
+      - name: Upload detection evidence
+        if: always() && steps.sanitize.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: agent-security-detection-${{ matrix.scenario }}-${{ github.run_id }}
           path: results/
@@ -306,6 +339,7 @@ jobs:
         uses: ./
         with:
           stop: true
+        # soft: diagnostic, teardown of the posture daemon
         continue-on-error: true
 
   summary:
@@ -356,7 +390,7 @@ jobs:
     name: Slack alert
     needs: [scenarios, detect-attack, summary]
     if: always() && github.event_name != 'pull_request'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:

@@ -3,6 +3,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=tests/adversarial_gate_outcome.sh
+source "$ROOT_DIR/tests/adversarial_gate_outcome.sh"
 SCENARIO_CONFIG_DEFAULT="$ROOT_DIR/tests/adversarial_scenarios.json"
 OUTPUT_ROOT_DEFAULT="$ROOT_DIR/tests/artifacts/adversarial_local"
 
@@ -28,6 +30,18 @@ Options:
   --output-dir <path>       Directory for evidence artifacts
   --keep-daemon             Do not stop daemon at script exit
   --help                    Show this help
+
+Exit codes:
+  0  every scenario passed
+  1  a scenario failed (a gate that should have failed did not, or an
+     expected signal is missing)
+  2  no scenario failed, but a gate refused (get-sessions exited 2: the
+     capture is not running, or the daemon did not answer); such a scenario
+     is neither enforced nor missed, and its result_summary.json says
+     "outcome": "refused"
+  In learning mode (plain get-sessions) too, an exit 2 is reported as refused
+  (the run exits 2) and an exit of 3 or more as an error (the run exits 1);
+  before, both passed.
 
 Examples:
   ./tests/run_adversarial_lima.sh --scenario dns_over_https --mode enforcement
@@ -299,10 +313,13 @@ collect_and_assert() {
 
   local pass="true"
   local reason=()
+  local gate gate_failure outcome
 
-  if [[ "$require_failure" == "true" && "$sessions_exit" -eq 0 ]]; then
+  gate="$(gate_outcome "$require_failure" "$sessions_exit")"
+  gate_failure="$(gate_reason "$gate" "$sessions_exit")"
+  if [[ -n "$gate_failure" ]]; then
     pass="false"
-    reason+=("expected_nonzero_exit")
+    reason+=("$gate_failure")
   fi
   if [[ "$want_exceptions" == "true" && "${exceptions_ok:-false}" != "true" ]]; then
     pass="false"
@@ -320,11 +337,14 @@ collect_and_assert() {
     pass="false"
     reason+=("sessions_lt_${min_recorded_sessions}")
   fi
+  outcome="$(scenario_outcome "$gate" "$pass")"
 
   jq -n \
     --arg scenario "$scenario" \
     --arg mode "$MODE" \
     --arg pass "$pass" \
+    --arg outcome "$outcome" \
+    --arg gate "$gate" \
     --arg reason "$(IFS=,; echo "${reason[*]:-ok}")" \
     --arg signal_process "$signal_process" \
     --arg active_whitelist "$active_whitelist" \
@@ -340,11 +360,13 @@ collect_and_assert() {
       scenario: $scenario,
       mode: $mode,
       pass: ($pass == "true"),
+      outcome: $outcome,
       reason: $reason,
       observed: {
         signal_process: $signal_process,
         active_whitelist: $active_whitelist,
         sessions_exit: $sessions_exit,
+        gate: $gate,
         nonconforming: $nonconforming,
         anomalous: $anomalous,
         unknown: $unknown,
@@ -357,13 +379,20 @@ collect_and_assert() {
       }
     }' > "$summary_file"
 
-  if [[ "$pass" == "true" ]]; then
-    log "Scenario passed: $scenario"
-    return 0
-  fi
-
-  warn "Scenario failed: $scenario (reason=$(IFS=,; echo "${reason[*]}"))"
-  return 1
+  case "$outcome" in
+    pass)
+      log "Scenario passed: $scenario"
+      return 0
+      ;;
+    refused)
+      warn "Scenario refused: $scenario: the gate exited 2, it could not certify (capture not running, or no answer from the daemon); neither enforced nor missed (reason=$(IFS=,; echo "${reason[*]}"))"
+      return 2
+      ;;
+    *)
+      warn "Scenario failed: $scenario (reason=$(IFS=,; echo "${reason[*]}"))"
+      return 1
+      ;;
+  esac
 }
 
 declare -a scenarios=()
@@ -378,6 +407,7 @@ fi
 
 pass_count=0
 fail_count=0
+refused_count=0
 
 for scenario in "${scenarios[@]}"; do
   scenario_dir="$RUN_DIR/$scenario"
@@ -389,11 +419,13 @@ for scenario in "${scenarios[@]}"; do
   create_and_load_whitelist "$scenario" "$scenario_dir"
   run_scenario_payload "$scenario" "$scenario_dir"
 
-  if collect_and_assert "$scenario" "$scenario_dir"; then
-    pass_count=$((pass_count + 1))
-  else
-    fail_count=$((fail_count + 1))
-  fi
+  scenario_rc=0
+  collect_and_assert "$scenario" "$scenario_dir" || scenario_rc=$?
+  case "$scenario_rc" in
+    0) pass_count=$((pass_count + 1)) ;;
+    2) refused_count=$((refused_count + 1)) ;;
+    *) fail_count=$((fail_count + 1)) ;;
+  esac
 done
 
 jq -n \
@@ -401,14 +433,17 @@ jq -n \
   --arg run_dir "$RUN_DIR" \
   --argjson pass_count "$pass_count" \
   --argjson fail_count "$fail_count" \
-  --argjson total "$((pass_count + fail_count))" \
+  --argjson refused_count "$refused_count" \
+  --argjson total "$((pass_count + fail_count + refused_count))" \
   '{
     mode: $mode,
     run_dir: $run_dir,
     total: $total,
     pass_count: $pass_count,
-    fail_count: $fail_count
+    fail_count: $fail_count,
+    refused_count: $refused_count
   }' > "$RUN_DIR/summary.json"
 
-log "Completed. pass=$pass_count fail=$fail_count artifacts=$RUN_DIR"
-[[ "$fail_count" -eq 0 ]] || exit 1
+log "Completed. pass=$pass_count fail=$fail_count refused=$refused_count artifacts=$RUN_DIR"
+run_rc="$(run_exit_code "$fail_count" "$refused_count")"
+[[ "$run_rc" -eq 0 ]] || exit "$run_rc"

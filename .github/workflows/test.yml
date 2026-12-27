@@ -1,10 +1,20 @@
 name: Test
 
+# The posture under test in the run's title: the release pipeline finds the
+# run it dispatched by it. Other runs keep the title GitHub gives them (an
+# empty run-name falls back to it).
+run-name: ${{ inputs.posture_version && format('{0} [posture_version={1}]', github.workflow, inputs.posture_version) || '' }}
+
 on:
   schedule:
     # Run daily at 01:00 UTC
     - cron: '0 1 * * *'
   workflow_dispatch:
+    inputs:
+      posture_version:
+        description: "edamame_posture release the action installs (X.Y.Z; default: the latest published). The release pipeline passes the version it built, still a prerelease"
+        type: string
+        default: ""
   push:
     branches:
       - 'dev'
@@ -12,18 +22,51 @@ on:
     paths:
       - 'action.yml'
       - 'CHANGELOG.md'
+      - 'ci/test_checkout_credentials.sh'
       - '.github/workflows/test.yml'
       - '.github/workflows/release.yml'
       
-# Auto cancel previous runs if they were not completed.
+# Auto cancel previous runs if they were not completed, within one trigger
+# and one posture version: the daily schedule never cancels a dispatch of
+# the release pipeline, nor one version's dispatch another's.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}${{ inputs.posture_version && format('-{0}', inputs.posture_version) || '' }}
   cancel-in-progress: true
 
-# Declare default permissions as read only.
-permissions: read-all
+# Read only: the checkout, and the run and artifact APIs the action reads
+# (wait_for_api, auto_whitelist).
+permissions:
+  contents: read
+  actions: read
+
+# The posture_version dispatch input, read by the action (its
+# edamame_posture_version input falls back to EDAMAME_ACTION_POSTURE_VERSION) and by
+# scripts/posture_release_ref.sh; empty on push and schedule: the latest
+# published release.
+env:
+  EDAMAME_ACTION_POSTURE_VERSION: ${{ inputs.posture_version }}
 
 jobs:
+  # The checkout's credential handling (checkout: true), offline against a
+  # local git server, with a customer's ~/.gitconfig in a temporary HOME: an
+  # insteadOf or a pushInsteadOf to a URL with a user part, an ssh rewrite,
+  # a workspace kept across jobs; persist_credentials true and false.
+  checkout-credentials:
+    name: Checkout credentials (offline, ${{ matrix.runs-on }})
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runs-on: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Test the checkout's credentials offline
+        run: bash ci/test_checkout_credentials.sh
+
   test-native:
     timeout-minutes: 90
     strategy:
@@ -52,7 +95,9 @@ jobs:
 
       # We don't use the EDAMAME Posture Action here, because we want to fully test the action.yml file
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # Test start
       - name: Test start
@@ -67,6 +112,7 @@ jobs:
           checkout: false
           # Set to true to test the whitelist creation
           network_scan: true
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # checkout with persist_credentials: false must leave no token in .git/config.
@@ -96,6 +142,7 @@ jobs:
         uses: ./
         with:
           verify_ebpf: true
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Test check-policy (local)
@@ -106,6 +153,7 @@ jobs:
           edamame_minimum_score: 1.0
           edamame_mandatory_threats: "encrypted disk disabled"
           edamame_mandatory_prefixes: ""
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
         
       # Test check-policy-for-domain
@@ -115,6 +163,7 @@ jobs:
         with:
           edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
           edamame_policy: 'Github & Gitlab'
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Test check-policy (local) with error
@@ -125,6 +174,7 @@ jobs:
           edamame_minimum_score: 5.0
           edamame_mandatory_threats: "no EPP"
           edamame_mandatory_prefixes: ""
+        # soft: judged-elsewhere, negative test, it must fail: 'Fail job if tests failed' fails the job when it succeeds
         continue-on-error: true
       
       # Test check-policy-for-domain with error
@@ -134,6 +184,7 @@ jobs:
         with:
           edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
           edamame_policy: "Invalid policy"
+        # soft: judged-elsewhere, negative test, it must fail: 'Fail job if tests failed' fails the job when it succeeds
         continue-on-error: true
 
       # Test dump sessions
@@ -143,6 +194,7 @@ jobs:
         with:
           dump_sessions_log: true
           exit_on_whitelist_exceptions: false
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Test create custom whitelists
@@ -152,6 +204,7 @@ jobs:
         with:
           create_custom_whitelists: true
           custom_whitelists_path: custom_whitelists.json
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
         
       # Test set custom whitelist
@@ -162,6 +215,7 @@ jobs:
         with:
           set_custom_whitelists: true
           custom_whitelists_path: custom_whitelists.json
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
         
       # Force session update and verify whitelist is active before augmentation
@@ -172,6 +226,7 @@ jobs:
         with:
           dump_sessions_log: true
           exit_on_whitelist_exceptions: false
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
       
       # Generate traffic to ensure whitelist creation has data
@@ -192,6 +247,7 @@ jobs:
         with:
           augment_custom_whitelists: true
           custom_whitelists_path: custom_whitelists.json
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Test display_logs collects daemon logs
@@ -200,6 +256,7 @@ jobs:
         uses: ./
         with:
           display_logs: true
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Assert daemon log dump produced files
@@ -216,6 +273,7 @@ jobs:
             exit 1
           fi
           echo "OK: $files daemon log file(s) collected"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Test stop
@@ -224,6 +282,7 @@ jobs:
         uses: ./
         with:
           stop: true
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
         
       # Test disconnected mode
@@ -238,6 +297,7 @@ jobs:
           whitelist: github_${{ matrix.os }}
           edamame_minimum_score: 1.0
           edamame_mandatory_threats: "encrypted disk disabled"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Test get sessions with disconnected mode
@@ -248,6 +308,7 @@ jobs:
         with:
           exit_on_whitelist_exceptions: false
           dump_sessions_log: true
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Stop posture before auto-whitelist test
@@ -256,6 +317,7 @@ jobs:
         uses: ./
         with:
           stop: true
+        # soft: diagnostic, teardown of the posture daemon
         continue-on-error: true
 
       # Test auto-whitelist feature. Two invocations, per the documented
@@ -285,6 +347,7 @@ jobs:
           auto_whitelist_stability_threshold: "0"
           auto_whitelist_stability_consecutive_runs: "3"
           auto_whitelist_max_iterations: "10"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Generate traffic for auto-whitelist
@@ -300,6 +363,7 @@ jobs:
         uses: ./
         with:
           dump_sessions_log: true
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # The first run of a fresh pool must learn, from traffic the capture
@@ -316,6 +380,7 @@ jobs:
           jq -e '.evaluated > 0' "$verdict" >/dev/null || { echo "::error::no egress session was checked"; exit 1; }
           jq -e '[.whitelists[] | select(.name == "custom_whitelist") | .endpoints | length] | add > 0' "$EDAMAME_AUTO_WHITELIST_DIR/auto_whitelist.json" >/dev/null ||
             { echo "::error::nothing was learned"; exit 1; }
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Stop posture after auto-whitelist test
@@ -323,6 +388,7 @@ jobs:
         uses: ./
         with:
           stop: true
+        # soft: diagnostic, teardown of the posture daemon
         continue-on-error: true
         
       - name: Fail job if tests failed
@@ -473,8 +539,8 @@ jobs:
           # Without that git pull in edamame_posture_action fails as well as other actions
           git config --global --add safe.directory '*'
           # Clone repository
-          git clone https://github.com/${{ github.repository }}.git .
-          git checkout ${{ github.ref_name }}
+          git clone "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git checkout "${GITHUB_REF_NAME}"
 
       - name: Manual checkout for Alpine containers
         if: ${{ contains(matrix.container_image, 'alpine') }}
@@ -482,8 +548,8 @@ jobs:
           apk update
           apk add --no-cache build-base git curl bash sudo
           git config --global --add safe.directory '*'
-          git clone https://github.com/${{ github.repository }}.git .
-          git checkout ${{ github.ref_name }}
+          git clone "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git checkout "${GITHUB_REF_NAME}"
 
       # Test start
       - name: Test start
@@ -498,6 +564,7 @@ jobs:
           checkout: false
           # Set to true to test the whitelist creation
           network_scan: true
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Test eBPF support verification (skip Ubuntu 18.04 which doesn't support eBPF well)
@@ -511,6 +578,7 @@ jobs:
         uses: ./
         with:
           verify_ebpf: true
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
       
       # Skip message for Ubuntu 18.04
@@ -528,6 +596,7 @@ jobs:
           edamame_minimum_score: 1.0
           edamame_mandatory_threats: "encrypted disk disabled"
           edamame_mandatory_prefixes: ""
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Test check-policy-for-domain
@@ -537,6 +606,7 @@ jobs:
         with:
           edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
           edamame_policy: 'Github & Gitlab'
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Test check-policy (local) with error
@@ -547,6 +617,7 @@ jobs:
           edamame_minimum_score: 5.0
           edamame_mandatory_threats: "no EPP"
           edamame_mandatory_prefixes: ""
+        # soft: judged-elsewhere, negative test, it must fail: 'Fail job if tests failed' fails the job when it succeeds
         continue-on-error: true
       
       # Test check-policy-for-domain with error
@@ -556,6 +627,7 @@ jobs:
         with:
           edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
           edamame_policy: "Invalid policy"
+        # soft: judged-elsewhere, negative test, it must fail: 'Fail job if tests failed' fails the job when it succeeds
         continue-on-error: true
 
       # Test dump sessions
@@ -565,6 +637,7 @@ jobs:
         with:
           dump_sessions_log: true
           exit_on_whitelist_exceptions: false
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Test create custom whitelists
@@ -574,6 +647,7 @@ jobs:
         with:
           create_custom_whitelists: true
           custom_whitelists_path: custom_whitelists.json
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
         
       # Test set custom whitelist
@@ -584,6 +658,7 @@ jobs:
         with:
           set_custom_whitelists: true
           custom_whitelists_path: custom_whitelists.json
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Force session update and verify whitelist is active before augmentation
@@ -594,6 +669,7 @@ jobs:
         with:
           dump_sessions_log: true
           exit_on_whitelist_exceptions: false
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Generate traffic to ensure whitelist creation has data
@@ -614,6 +690,7 @@ jobs:
         with:
           augment_custom_whitelists: true
           custom_whitelists_path: custom_whitelists.json
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Test stop
@@ -622,6 +699,7 @@ jobs:
         uses: ./
         with:
           stop: true
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Test disconnected mode
@@ -636,6 +714,7 @@ jobs:
           whitelist: github_${{ matrix.os }}
           edamame_minimum_score: 1.0
           edamame_mandatory_threats: "encrypted disk disabled"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Test get sessions with disconnected mode
@@ -646,6 +725,7 @@ jobs:
         with:
           exit_on_whitelist_exceptions: false
           dump_sessions_log: true
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # Stop posture before auto-whitelist test
@@ -654,6 +734,7 @@ jobs:
         uses: ./
         with:
           stop: true
+        # soft: diagnostic, teardown of the posture daemon
         continue-on-error: true
 
       # Test auto-whitelist feature. Two invocations, per the documented
@@ -681,6 +762,7 @@ jobs:
           auto_whitelist_stability_threshold: "0"
           auto_whitelist_stability_consecutive_runs: "3"
           auto_whitelist_max_iterations: "10"
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Generate traffic for auto-whitelist
@@ -696,6 +778,7 @@ jobs:
         uses: ./
         with:
           dump_sessions_log: true
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       # The first run of a fresh pool must learn, from traffic the capture
@@ -712,6 +795,7 @@ jobs:
           jq -e '.evaluated > 0' "$verdict" >/dev/null || { echo "::error::no egress session was checked"; exit 1; }
           jq -e '[.whitelists[] | select(.name == "custom_whitelist") | .endpoints | length] | add > 0' "$EDAMAME_AUTO_WHITELIST_DIR/auto_whitelist.json" >/dev/null ||
             { echo "::error::nothing was learned"; exit 1; }
+        # soft: judged-elsewhere, 'Fail job if tests failed' fails the job on its outcome
         continue-on-error: true
 
       - name: Stop posture after auto-whitelist test
@@ -719,6 +803,7 @@ jobs:
         uses: ./
         with:
           stop: true
+        # soft: diagnostic, teardown of the posture daemon
         continue-on-error: true
 
       - name: Fail job if tests failed
@@ -770,7 +855,7 @@ jobs:
     name: Slack alert
     needs: [test-native, test-container]
     if: always() && github.event_name != 'pull_request'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:

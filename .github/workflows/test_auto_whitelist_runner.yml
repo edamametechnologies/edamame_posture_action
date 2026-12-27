@@ -2,12 +2,16 @@ name: Test Auto-Whitelist Runner
 
 # Orchestrates runs of test_auto_whitelist_feature.yml to validate the
 # auto-whitelist lifecycle on real runners (tests/test_auto_whitelist_feature.sh):
-#   1. Clean slate (the test's artifacts are deleted)
+#   1. A pool of its own, named after this run and attempt (an iteration of a
+#      cancelled run writes only that run's pool); the artifacts of the pool
+#      names earlier versions shared are deleted
 #   2. Learning runs, each started in the mode the previous run saved
 #   3. An enforcing run that must fail on the CVE-2025-30066 gist fetch,
 #      report it and not learn it
 # Fails on any iteration failure, a broken state chain, or no enforcing run
-# within the budget.
+# within the budget. The job summary lists the iterations and, for the
+# enforcing run, why it enforced (stable or max_iterations) and the sessions
+# outside the whitelist other than the gist fetch.
 
 on:
   schedule:
@@ -46,6 +50,8 @@ jobs:
           auto_remediate: false
           network_scan: false
           checkout: true
+          # The lifecycle test reads the checkout; no later git command uses origin.
+          persist_credentials: false
           wait_for_api: true
 
       - name: "Run lifecycle test"
@@ -57,7 +63,7 @@ jobs:
 
       - name: "Upload test artifacts"
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: auto-whitelist-test-results-${{ github.run_id }}
           path: /tmp/auto_whitelist_test_results

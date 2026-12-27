@@ -1,5 +1,10 @@
 name: Test Adversarial Evasion Patterns
 
+# The posture under test in the run's title: the release pipeline finds the
+# run it dispatched by it. Other runs keep the title GitHub gives them (an
+# empty run-name falls back to it).
+run-name: ${{ inputs.posture_version && format('{0} [posture_version={1}]', github.workflow, inputs.posture_version) || '' }}
+
 on:
   workflow_dispatch:
     inputs:
@@ -16,6 +21,10 @@ on:
         required: false
         default: false
         type: boolean
+      posture_version:
+        description: "edamame_posture release the action installs (X.Y.Z; default: the latest published). The release pipeline passes the version it built, still a prerelease"
+        type: string
+        default: ""
   push:
     branches:
       - 'dev'
@@ -27,6 +36,13 @@ on:
 
 permissions:
   contents: read
+
+# The posture_version dispatch input, read by the action (its
+# edamame_posture_version input falls back to EDAMAME_ACTION_POSTURE_VERSION) and by
+# scripts/posture_release_ref.sh; empty on push and schedule: the latest
+# published release.
+env:
+  EDAMAME_ACTION_POSTURE_VERSION: ${{ inputs.posture_version }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -41,7 +57,9 @@ jobs:
       strict: ${{ steps.build.outputs.strict }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Build matrix from scenario config
         id: build
@@ -49,14 +67,14 @@ jobs:
         run: |
           set -euo pipefail
           strict="false"
-          if [[ "${{ github.event_name }}" == "schedule" || "${{ inputs.gating_mode }}" == "strict" ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" || "${INPUTS_GATING_MODE}" == "strict" ]]; then
             strict="true"
           fi
           echo "strict=$strict" >> "$GITHUB_OUTPUT"
 
           # Include allowed_domain_exfil only when requested via workflow_dispatch.
           include_allowed="false"
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.include_allowed_domain_exfil }}" == "true" ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUTS_INCLUDE_ALLOWED_DOMAIN_EXFIL}" == "true" ]]; then
             include_allowed="true"
           fi
 
@@ -78,6 +96,9 @@ jobs:
             }
           ' tests/adversarial_scenarios.json)"
           echo "matrix=$matrix_json" >> "$GITHUB_OUTPUT"
+        env:
+          INPUTS_GATING_MODE: ${{ inputs.gating_mode }}
+          INPUTS_INCLUDE_ALLOWED_DOMAIN_EXFIL: ${{ inputs.include_allowed_domain_exfil }}
 
   adversarial-core:
     name: Scenario (${{ matrix.scenario }})
@@ -91,7 +112,9 @@ jobs:
       STRICT_MODE: ${{ needs.generate-matrix.outputs.strict }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup EDAMAME Posture (disconnected)
         uses: ./
@@ -148,14 +171,17 @@ jobs:
 
       - name: Execute adversarial scenario
         run: |
-          jq -r --arg s "${{ matrix.scenario }}" '.scenarios[] | select(.id == $s) | .command' \
+          jq -r --arg s "${MATRIX_SCENARIO}" '.scenarios[] | select(.id == $s) | .command' \
             tests/adversarial_scenarios.json > ./payload.sh
           chmod +x ./payload.sh
           bash ./payload.sh
           sleep 10
+        env:
+          MATRIX_SCENARIO: ${{ matrix.scenario }}
 
       - name: Verify violation detection
         id: verify
+        # soft: judged-elsewhere, negative test, it must fail: 'Gate core scenario' fails the job when it did not, in strict mode (schedule, or gating_mode strict) for scenarios with require_failure; observe mode is advisory by design
         continue-on-error: true
         uses: ./
         with:
@@ -188,7 +214,7 @@ jobs:
 
       - name: Upload evidence artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: adversarial-${{ matrix.scenario }}-${{ github.run_id }}
           path: |
@@ -202,9 +228,9 @@ jobs:
         run: |
           echo "STRICT_MODE=${STRICT_MODE}"
           echo "verify.outcome=${{ steps.verify.outcome }}"
-          echo "ci_ready=${{ matrix.ci_ready }}"
-          echo "require_failure=${{ matrix.require_failure }}"
-          echo "expected_pattern=${{ matrix.expected_pattern }}"
+          echo "ci_ready=${MATRIX_CI_READY}"
+          echo "require_failure=${MATRIX_REQUIRE_FAILURE}"
+          echo "expected_pattern=${MATRIX_EXPECTED_PATTERN}"
           to_int() {
             raw="$(printf '%s' "${1:-}" | tr -cd '0-9')"
             [[ -n "$raw" ]] || raw="0"
@@ -215,22 +241,22 @@ jobs:
           echo "exceptions.nonconforming=$nonconforming"
           echo "exceptions.unknown=$unknown"
 
-          if [[ "${{ matrix.ci_ready }}" != "true" ]]; then
+          if [[ "${MATRIX_CI_READY}" != "true" ]]; then
             echo "Non-CI-ready scenario: not gating."
             exit 0
           fi
 
-          if [[ "${STRICT_MODE}" == "true" && "${{ matrix.require_failure }}" == "true" && $((nonconforming + unknown)) -le 0 ]]; then
+          if [[ "${STRICT_MODE}" == "true" && "${MATRIX_REQUIRE_FAILURE}" == "true" && $((nonconforming + unknown)) -le 0 ]]; then
             echo "Expected whitelist exceptions in strict mode but none were captured."
             exit 1
           fi
 
-          if [[ "${STRICT_MODE}" == "true" && "${{ matrix.require_failure }}" == "true" && "${{ steps.verify.outcome }}" != "failure" ]]; then
+          if [[ "${STRICT_MODE}" == "true" && "${MATRIX_REQUIRE_FAILURE}" == "true" && "${{ steps.verify.outcome }}" != "failure" ]]; then
             echo "Expected get-sessions to fail in strict mode but it did not."
             exit 1
           fi
-          expected_pattern="${{ matrix.expected_pattern }}"
-          if [[ "${STRICT_MODE}" == "true" && "${{ matrix.require_failure }}" == "true" && -n "$expected_pattern" ]]; then
+          expected_pattern="${MATRIX_EXPECTED_PATTERN}"
+          if [[ "${STRICT_MODE}" == "true" && "${MATRIX_REQUIRE_FAILURE}" == "true" && -n "$expected_pattern" ]]; then
             if ! grep -Eiq "$expected_pattern" ./exceptions.log ./sessions.log 2>/dev/null; then
               echo "Expected scenario-specific evidence matching: $expected_pattern"
               exit 1
@@ -239,12 +265,17 @@ jobs:
           if [[ "${STRICT_MODE}" != "true" ]]; then
             echo "Observe mode: not gating on detection outcome."
           fi
+        env:
+          MATRIX_CI_READY: ${{ matrix.ci_ready }}
+          MATRIX_REQUIRE_FAILURE: ${{ matrix.require_failure }}
+          MATRIX_EXPECTED_PATTERN: ${{ matrix.expected_pattern }}
 
       - name: Stop posture daemon
         if: always()
         uses: ./
         with:
           stop: true
+        # soft: diagnostic, teardown of the posture daemon
         continue-on-error: true
 
   # allowed_domain_exfil is included in the matrix when requested via workflow_dispatch.
@@ -253,7 +284,7 @@ jobs:
     name: Slack alert
     needs: [generate-matrix, adversarial-core]
     if: always() && github.event_name != 'pull_request'
-    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@main
+    uses: edamametechnologies/.github/.github/workflows/slack-notify.yml@24e8d74517ab68d1b7fc794340da06c92831fe90 # main
     with:
       results: ${{ toJSON(needs) }}
     secrets:

@@ -7,7 +7,12 @@ name: Test Auto-Whitelist Logic
 # and stability counting, and every download/listing failure failing the job.
 # `gh` and the posture CLI are stubs, so the legs run anywhere bash and jq
 # run, including Windows (where `sort` can resolve to sort.exe) and a
-# container without unzip.
+# container without unzip. It also runs action.yml's step "Apply this job's
+# whitelist" as it is, and the lifecycle test's orchestrator
+# (tests/test_auto_whitelist_feature.sh) against a stub gh: its pool per run
+# and its job summary. The hosted and container legs also run
+# tests/test_adversarial_gate_outcome.sh: how the adversarial runner
+# (tests/run_adversarial_lima.sh) reads the get-sessions gate's exit code.
 
 on:
   schedule:
@@ -19,14 +24,32 @@ on:
       - 'main'
     paths:
       - 'scripts/auto_whitelist.sh'
+      - 'scripts/whitelist_replaced.sh'
+      - 'scripts/log_filter.sh'
+      - 'scripts/print_logs.sh'
+      - 'scripts/sanitize_logs.py'
       - 'tests/test_auto_whitelist_logic.sh'
+      - 'tests/test_auto_whitelist_feature.sh'
+      - 'tests/adversarial_gate_outcome.sh'
+      - 'tests/run_adversarial_lima.sh'
+      - 'tests/test_adversarial_gate_outcome.sh'
       - '.github/workflows/test_auto_whitelist_logic.yml'
+      - '.github/workflows/test_auto_whitelist_feature.yml'
       - 'action.yml'
   pull_request:
     paths:
       - 'scripts/auto_whitelist.sh'
+      - 'scripts/whitelist_replaced.sh'
+      - 'scripts/log_filter.sh'
+      - 'scripts/print_logs.sh'
+      - 'scripts/sanitize_logs.py'
       - 'tests/test_auto_whitelist_logic.sh'
+      - 'tests/test_auto_whitelist_feature.sh'
+      - 'tests/adversarial_gate_outcome.sh'
+      - 'tests/run_adversarial_lima.sh'
+      - 'tests/test_adversarial_gate_outcome.sh'
       - '.github/workflows/test_auto_whitelist_logic.yml'
+      - '.github/workflows/test_auto_whitelist_feature.yml'
       - 'action.yml'
 
 concurrency:
@@ -44,12 +67,19 @@ jobs:
       matrix:
         runs-on: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.runs-on }}
-    timeout-minutes: 20
+    # The Windows leg starts processes slowly: up to 20 minutes with the 67
+    # scenarios of 1.2.8, which are about 120 now (the other legs took 2 to 5).
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Run the auto-whitelist logic tests
         shell: bash
         run: bash tests/test_auto_whitelist_logic.sh
+      - name: Run the adversarial gate outcome tests
+        shell: bash
+        run: bash tests/test_adversarial_gate_outcome.sh
 
   container:
     name: Logic (${{ matrix.image }})
@@ -64,7 +94,8 @@ jobs:
     steps:
       # JavaScript actions (actions/checkout) do not run in every container
       # (the Alpine one); fetch the sources with git. Only bash and jq are
-      # installed: no unzip.
+      # installed: no unzip, and no Python 3, so these legs check that a log
+      # the sanitizer cannot read is named and not printed.
       - name: Install bash, git and jq
         shell: sh
         run: |
@@ -92,6 +123,9 @@ jobs:
       - name: Run the auto-whitelist logic tests
         shell: bash
         run: bash src/tests/test_auto_whitelist_logic.sh
+      - name: Run the adversarial gate outcome tests
+        shell: bash
+        run: bash src/tests/test_adversarial_gate_outcome.sh
 
   # A self-hosted Windows runner: the script runs under the runner's own Git
   # Bash and PATH. Not on push or pull requests: a self-hosted runner only
@@ -100,7 +134,7 @@ jobs:
     name: Logic (vm-runner-windows)
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: vm-runner-windows
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       # Like every job on a self-hosted runner: EDAMAME Posture first, with
       # attack pattern detection, and its gate last. The published action
@@ -129,7 +163,9 @@ jobs:
         env:
           EDAMAME_LLM_API_KEY: ${{ secrets.EDAMAME_LLM_API_KEY }}
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Run the auto-whitelist logic tests
         shell: bash

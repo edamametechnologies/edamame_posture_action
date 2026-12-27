@@ -13,7 +13,11 @@
 #
 # The run's mode is decided from the state BEFORE the run: a stable whitelist
 # is enforced first, and a new endpoint fails the job instead of being
-# learned. The whitelist and its state travel in one artifact per runner pool,
+# learned. A whitelist that has not settled after auto_whitelist_max_iterations
+# runs keeps learning and says so in every run (auto_whitelist_unsettled:
+# learn, the default), or is enforced as it stands (enforce).
+# promote_exceptions acts on enforcing runs only: a learning run learns
+# whatever it says. The whitelist and its state travel in one artifact per runner pool,
 # OS and architecture, taken only from runs of the same workflow, branch and
 # repository (never a fork) with a trusted trigger. Any failure to list or
 # download artifacts fails the job: only a listing that answered and holds no
@@ -22,11 +26,16 @@
 # and only on sessions active since this job's setup (a daemon on a
 # persistent runner outlives jobs).
 #
-# Tools: bash, jq, gh, and the posture CLI in EDAMAME_POSTURE_CMD. No sort,
-# unzip or bc: on Windows `sort` can resolve to sort.exe, and containers may
-# lack unzip.
+# Tools: bash, jq, gh, awk (log_filter.sh, beside this script), and the
+# posture CLI in EDAMAME_POSTURE_CMD. No sort, unzip or bc: on Windows `sort`
+# can resolve to sort.exe, and containers may lack unzip.
 
 set -euo pipefail
+
+# What the posture CLI prints reaches the job log through the action's shared
+# filter (log_filter.sh).
+LOG_FILTER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/log_filter.sh"
+readonly LOG_FILTER
 
 # jq.exe on Windows ends lines with CR LF: strip the CR so values compare
 # equal on every OS. pipefail keeps jq's exit status (jq -e).
@@ -42,12 +51,83 @@ readonly FORMAT
 SESSION_RETENTION_SECS=7200
 readonly SESSION_RETENTION_SECS
 
+# What the state keeps of the runs that learned (recent_runs), for the
+# warning of a whitelist that has not settled: the last RECENT_RUNS_KEPT
+# runs, each with its counts and at most RECENT_NAMES_KEPT of the endpoints
+# it added. The warning names at most RECENT_NAMES_SHOWN of them.
+RECENT_RUNS_KEPT=5
+RECENT_NAMES_KEPT=20
+RECENT_NAMES_SHOWN=10
+readonly RECENT_RUNS_KEPT RECENT_NAMES_KEPT RECENT_NAMES_SHOWN
+
+# jq definitions for recent_runs and for the names the log shows. A state
+# written before the field existed has none, and a value that is not a list
+# of runs reads as none: the field only informs the warning, so a malformed
+# one never stops a run. Every text is stored on one line (a control
+# character becomes "?") and cut to 200 characters.
+#
+# What the log prints from the daemon's answers and from a stored state is
+# shown as text, never read by the runner as a workflow command ("::" at the
+# start of a line, "##[" anywhere in it, %0A in a command's message):
+# - log_safe is applied to every name, address, port, protocol, process,
+#   owner, AS number and run id the log prints: every character but letters,
+#   digits, space and . * _ : / < > , ( ) - becomes "?", and the text is cut
+#   to 200 characters. It then cannot open "##[", end a line or carry a %
+#   escape. field($default) is log_safe with $default for a missing or empty
+#   value.
+# - log_text is applied to an error text the daemon gave: control characters
+#   and % become "?", and "##[" becomes "## [". The daemon's reasons are
+#   sentences (apostrophes, semicolons, more than 200 characters), and they
+#   are kept whole.
+# - ":" stays in both (IPv6 addresses, ports), so no line the log prints
+#   starts with one of these values, even an empty one: each line starts with
+#   fixed text ("  - ", "  iteration", "Result:", "::warning::auto_whitelist:").
+#
+# endpoint_label names an endpoint of the whitelist file as the log shows it
+# ("TCP api.github.com:443"). The $ names in it are jq variables, not shell ones.
+# shellcheck disable=SC2016
+RECENT_RUNS_JQ='
+  def one_line: tostring | gsub("[[:cntrl:]]"; "?") | .[0:200];
+  def log_safe: tostring | gsub("[^A-Za-z0-9 .*_:/<>,()-]"; "?") | .[0:200];
+  def field($default): if . == null or . == "" then $default else log_safe end;
+  def log_text: tostring | gsub("[[:cntrl:]]"; "?") | gsub("%"; "?") | gsub("##\\["; "## [");
+  def count: if type == "number" and . >= 0 then floor else null end;
+  def last_of($n): .[(length - $n | if . < 0 then 0 else . end):];
+  def recent_runs($max_runs; $max_names):
+    if type == "array" then
+      [ .[] | objects
+        | {iteration: (.iteration | count), run_id: ((.run_id // "") | one_line),
+           outside: (.outside | count), added: (.added | count), removed: (.removed | count),
+           names: (if (.names | type) == "array" then [.names[] | one_line] | .[:$max_names] else [] end)} ]
+      | last_of($max_runs)
+    else [] end;
+  def endpoint_label:
+    if type != "object" then one_line
+    else
+      ([(.domain // empty), (if (.domains | type) == "array" then .domains[] else empty end)] | map(tostring) | join(",")) as $named
+      | ([(.ip // empty), (if (.ips | type) == "array" then .ips[] else empty end)] | map(tostring) | join(",")) as $addressed
+      | ((.protocol // "?") | tostring) + " "
+        + (if $named != "" then $named
+           elif $addressed != "" then $addressed
+           else "AS\(.as_number // "?") (unnamed traffic)" end)
+        + (if .port != null then ":\(.port)"
+           elif (.ports | type) == "array" and (.ports | length) > 0 then
+             ":" + (.ports | map(if type == "object" then "\(.start)-\(.end)" else tostring end) | join(","))
+           else "" end)
+      | one_line
+    end;'
+readonly RECENT_RUNS_JQ
+
 WORK="${RUNNER_TEMP:?RUNNER_TEMP is not set}/edamame-auto-whitelist"
 CONFIG="$WORK/auto_whitelist_config.json"
 WHITELIST="$WORK/auto_whitelist.json"
 STATE="$WORK/auto_whitelist_state.json"
 VERDICT="$WORK/auto_whitelist_verdict.json"
 ADDED="$WORK/auto_whitelist_added.json"
+# recent_runs between the steps of a job (not uploaded): passed to jq as a
+# file, since five runs of 20 names can pass what one argument may hold on
+# Windows (32 K characters for a whole command line).
+RECENT="$WORK/auto_whitelist_recent_runs.json"
 NON_CONFORMING="$WORK/auto_whitelist_non_conforming.json"
 CHECK_OUT="$WORK/auto_whitelist_check.json"
 CHECK_RC=0
@@ -276,10 +356,101 @@ validate_whitelist_file() {
   jq -e '(.whitelists | map(select(.name == "custom_whitelist")) | length) == 1' "$1" >/dev/null 2>&1
 }
 
+# removed_endpoints OLD NEW: the custom_whitelist endpoints of the whitelist
+# file OLD that no endpoint of NEW still allows, as a JSON array. An endpoint
+# of NEW allows an endpoint of OLD when it has the same protocol, process and
+# unresolved_only; allows each of its names (the same name, or a family
+# pattern that takes it: `<chars>` one or more letters, digits, `-` or `_`,
+# `<digits:1-N>` one to N digits, within one label), or, for an endpoint
+# without names, has no names either and the same AS number; holds every one
+# of its addresses, and none when it holds none and has no names (such an
+# endpoint allows every address of its network: it is allowed by another with
+# the same AS number, owner and country only); and allows every port it
+# allows (no port allows any).
+# Names compare without ASCII case. The description is not read. A learned
+# list that only widens an endpoint (more ports or addresses, its name taken
+# into a family) removes nothing.
+removed_endpoints() {
+  jq -n --slurpfile old "$1" --slurpfile new "$2" '
+    def lc: if type == "string" then ascii_downcase else . end;
+    def uc: if type == "string" then ascii_upcase else . end;
+    def custom: [.whitelists[]? | select(.name == "custom_whitelist") | .endpoints[]?];
+    def names: [(.domain // empty), ((.domains // [])[])] | map(lc) | unique;
+    def addresses: [(.ip // empty), ((.ips // [])[])] | unique;
+    def ranges: [(.port // empty | {s: ., e: .}),
+      ((.ports // [])[] | if type == "number" then {s: ., e: .} else {s: .start, e: .end} end)];
+    def family: (capture("^(?<head>[^<>*]*)<(?<span>chars|digits:1-(?<max>[1-9][0-9]*))>(?<tail>[^<>*]*)$") // null);
+    def part: test("^[a-z0-9_-]*$");
+    def allows($p; $n):
+      if $p == $n then true
+      else ($p | family) as $f
+      | if $f == null then false
+        elif ($n | test("[<>]")) then
+          ($n | family) as $g
+          | if $g == null then false
+            elif $f.span == "chars" then
+              ($g.head | startswith($f.head)) and ($g.tail | endswith($f.tail))
+              and (($g.head[($f.head | length):] + $g.tail[:(($g.tail | length) - ($f.tail | length))]) | part)
+            else
+              $g.head == $f.head and $g.tail == $f.tail and $g.span != "chars"
+              and (($g.max | tonumber) <= ($f.max | tonumber))
+            end
+        elif (($n | startswith($f.head)) and ($n | endswith($f.tail))
+          and (($n | length) > (($f.head | length) + ($f.tail | length)))) then
+          ($n[($f.head | length):(($n | length) - ($f.tail | length))]) as $mid
+          | if $f.span == "chars" then ($mid | test("^[a-z0-9_-]+$"))
+            else ($mid | test("^[0-9]+$")) and (($mid | length) <= ($f.max | tonumber))
+            end
+        else false
+        end
+      end;
+    def covers($l; $s):
+      (($l.protocol | uc) == ($s.protocol | uc))
+      and (($l.process | lc) == ($s.process | lc))
+      and (($l.unresolved_only // false) == ($s.unresolved_only // false))
+      and (($s | names) as $sn | ($l | names) as $ln
+        | if ($sn | length) > 0 then all($sn[]; . as $n | any($ln[]; allows(.; $n)))
+          elif ($s | addresses | length) > 0 then ($ln | length) == 0 and $l.as_number == $s.as_number
+          else ($ln | length) == 0 and ($l | addresses | length) == 0
+            and $l.as_number == $s.as_number
+            and ($l.as_owner | lc) == ($s.as_owner | lc)
+            and ($l.as_country | lc) == ($s.as_country | lc)
+          end)
+      and (((($s | addresses) - ($l | addresses)) | length) == 0)
+      and (($l | ranges) as $lr | ($s | ranges) as $sr
+        | if ($lr | length) == 0 then true
+          else ($sr | length) > 0 and all($sr[]; . as $x | any($lr[]; .s <= $x.s and $x.e <= .e))
+          end);
+    ($new[0] | custom) as $kept
+    | [$old[0] | custom | .[] | . as $s | select(any($kept[]; covers(.; $s)) | not)]'
+}
+
+# mode_for ITERATION STABLE_COUNT CONSECUTIVE MAX_ITERATIONS UNSETTLED prints
+# the mode a run starts in and why ("mode reason"), from the state saved
+# before it. A whitelist that saw nothing new for CONSECUTIVE runs in a row
+# is enforced (stable), whatever the run count. One that has not settled
+# after MAX_ITERATIONS runs keeps learning (unsettled) when UNSETTLED is
+# learn, and is enforced as it stands (max_iterations) when it is enforce.
+mode_for() {
+  local iteration="$1" stable_count="$2" consecutive="$3" max_iterations="$4" unsettled="$5"
+  if ((stable_count >= consecutive)); then
+    printf 'enforcing stable'
+  elif ((iteration >= max_iterations)); then
+    if [[ "$unsettled" == "enforce" ]]; then
+      printf 'enforcing max_iterations'
+    else
+      printf 'learning unsettled'
+    fi
+  else
+    printf 'learning learning'
+  fi
+}
+
 setup() {
   local name branch workflow_path event selection tmp errfile
   local iteration=0 stable_count=0 first_run=true start_mode=learning start_reason=first_run
   local consecutive="${AW_CONSECUTIVE:-3}" max_iterations="${AW_MAX_ITERATIONS:-25}" threshold="${AW_THRESHOLD:-0}"
+  local unsettled
   if ! is_integer "$consecutive" || ((consecutive == 0)); then
     fail "auto_whitelist_stability_consecutive_runs must be a positive integer (got '$consecutive')"
   fi
@@ -288,10 +459,16 @@ setup() {
   fi
   is_number "$threshold" || fail "auto_whitelist_stability_threshold must be a number (got '$threshold')"
   threshold=$(jq -n --arg t "$threshold" '$t | tonumber')
+  unsettled=$(lower "${AW_UNSETTLED:-learn}")
+  if [[ "$unsettled" != "learn" && "$unsettled" != "enforce" ]]; then
+    fail "auto_whitelist_unsettled must be learn or enforce (got '$(printf '%s' "${AW_UNSETTLED:-}" | tr '\r\n' '  ')')"
+  fi
 
   rm -rf "$WORK"
   mkdir -p "$WORK"
   errfile="$WORK/gh_error.txt"
+  # No run has learned yet; a state that records some replaces this below.
+  printf '[]\n' > "$RECENT"
 
   # Files earlier versions of the action kept in the home directory: on a
   # persistent runner they belong to whatever job ran last.
@@ -343,15 +520,14 @@ setup() {
     is_integer "$iteration" || fail "auto_whitelist: corrupt state in $name (iteration '$iteration')"
     is_integer "$stable_count" || fail "auto_whitelist: corrupt state in $name (stable_count '$stable_count')"
     first_run=false
-    if ((stable_count >= consecutive)); then
-      start_mode=enforcing
-      start_reason=stable
-    elif ((iteration >= max_iterations)); then
-      start_mode=enforcing
-      start_reason=max_iterations
-    else
-      start_mode=learning
-      start_reason=learning
+    read -r start_mode start_reason <<< "$(mode_for "$iteration" "$stable_count" "$consecutive" "$max_iterations" "$unsettled")"
+    # The runs that learned, as the state saved them (none in a state
+    # written before recent_runs existed), carried to the teardown through
+    # the config, as the counters are.
+    if ! jq -c --argjson runs "$RECENT_RUNS_KEPT" --argjson names "$RECENT_NAMES_KEPT" \
+      "$RECENT_RUNS_JQ"' .recent_runs | recent_runs($runs; $names)' "$STATE" > "$RECENT" 2>/dev/null ||
+      [[ ! -s "$RECENT" ]]; then
+      printf '[]\n' > "$RECENT"
     fi
   fi
 
@@ -383,11 +559,13 @@ setup() {
     --argjson threshold "$threshold" \
     --argjson consecutive "$consecutive" \
     --argjson max_iterations "$max_iterations" \
+    --arg unsettled "$unsettled" \
     --arg start_mode "$start_mode" \
     --arg start_reason "$start_reason" \
     --argjson first_run "$first_run" \
     --argjson iteration "$iteration" \
     --argjson stable_count "$stable_count" \
+    --slurpfile recent_runs "$RECENT" \
     --arg run_id "${GITHUB_RUN_ID:-}" \
     --arg run_attempt "${GITHUB_RUN_ATTEMPT:-}" \
     --arg job "${GITHUB_JOB:-}" \
@@ -399,8 +577,10 @@ setup() {
     --argjson source "${selection:-null}" \
     '{format: $format, artifact_name: $artifact_name, input_artifact_name: $input_artifact_name,
       stability_threshold: $threshold, stability_consecutive_runs: $consecutive,
-      max_iterations: $max_iterations, start_mode: $start_mode, start_reason: $start_reason,
+      max_iterations: $max_iterations, unsettled: $unsettled,
+      start_mode: $start_mode, start_reason: $start_reason,
       first_run: $first_run, iteration: $iteration, stable_count: $stable_count,
+      recent_runs: $recent_runs[0],
       run_id: $run_id, run_attempt: $run_attempt, job: $job, setup_time: $setup_time,
       setup_epoch: $setup_epoch,
       branch: $branch, workflow: $workflow, whitelist_sha256: $sha, source: $source}' > "$CONFIG"
@@ -413,18 +593,23 @@ setup() {
   # reflects it. The teardown checks against the file, not the daemon.
   local out
   if ! out=$(posture set-custom-whitelists-from-file "$WHITELIST" 2>&1); then
-    printf '%s\n' "$out"
+    printf '%s\n' "$out" | bash "$LOG_FILTER"
     fail "auto_whitelist: the daemon refused the whitelist ($name). Nothing would be checked; stopping."
   fi
-  [[ -n "$out" ]] && printf '%s\n' "$out"
+  if [[ -n "$out" ]]; then printf '%s\n' "$out" | bash "$LOG_FILTER"; fi
   local active
-  active=$(posture get-whitelist-name 2>/dev/null | tr -d '\r' | tail -1 || true)
+  active=$(posture get-whitelist-name 2>/dev/null | tr -d '\r' | tail -1 | bash "$LOG_FILTER" || true)
   [[ "$active" == "custom_whitelist" ]] ||
     fail "auto_whitelist: after loading, the daemon enforces '${active:-nothing}' instead of custom_whitelist."
 
   case "$start_mode:$start_reason" in
     learning:first_run)
       log "Mode: LEARNING (first run). This job's traffic becomes the whitelist; nothing fails on it."
+      ;;
+    learning:unsettled)
+      local position="past"
+      ((iteration > max_iterations)) || position="at"
+      log "Mode: LEARNING, NOT SETTLED (iteration $((iteration + 1)); $iteration runs, $position auto_whitelist_max_iterations ($max_iterations), and $stable_count/$consecutive consecutive runs without a new endpoint, $endpoints endpoints). With auto_whitelist_unsettled: learn the whitelist keeps learning: a new endpoint does not fail the job until $consecutive consecutive runs see nothing new. The teardown reports what the last runs added."
       ;;
     learning:*)
       log "Mode: LEARNING (iteration $((iteration + 1)), $stable_count/$consecutive consecutive runs without a new endpoint, $endpoints endpoints). Nothing fails on new endpoints yet."
@@ -433,7 +618,7 @@ setup() {
       log "Mode: ENFORCING ($stable_count consecutive runs saw nothing new; $endpoints endpoints). A new endpoint fails this job and is not learned."
       ;;
     enforcing:max_iterations)
-      warn "auto_whitelist: the whitelist did not settle within $max_iterations learning runs; it is enforced as it stands ($endpoints endpoints). A new endpoint fails this job."
+      warn "auto_whitelist: the whitelist did not settle within $max_iterations learning runs; it is enforced as it stands (auto_whitelist_unsettled: enforce; $endpoints endpoints). A new endpoint fails this job."
       ;;
   esac
 }
@@ -632,6 +817,18 @@ teardown() {
   local setup_epoch
   setup_epoch=$(jq -r '.setup_epoch | numbers' "$CONFIG")
   local promote="${AW_PROMOTE:-false}"
+  # How the setup treats a whitelist that has not settled. A config without
+  # the key was written by a setup older than auto_whitelist_unsettled, which
+  # enforced such a whitelist: read it that way.
+  local unsettled
+  unsettled=$(jq -r '.unsettled // "enforce"' "$CONFIG")
+  [[ "$unsettled" == "learn" ]] || unsettled=enforce
+  # The runs the setup carried (recent_runs), in a file: see RECENT.
+  if ! jq -c --argjson runs "$RECENT_RUNS_KEPT" --argjson names "$RECENT_NAMES_KEPT" \
+    "$RECENT_RUNS_JQ"' .recent_runs | recent_runs($runs; $names)' "$CONFIG" > "$RECENT" 2>/dev/null ||
+    [[ ! -s "$RECENT" ]]; then
+    printf '[]\n' > "$RECENT"
+  fi
 
   # 1. Check this job's traffic against the whitelist it started from, once
   #    the daemon has taken in the last of it.
@@ -645,7 +842,7 @@ teardown() {
   fi
   rc=$CHECK_RC
   if ! printf '%s' "$check" | jq -e 'type == "object" and has("success")' >/dev/null 2>&1; then
-    cat "$WORK/check_error.txt" >&2 || true
+    bash "$LOG_FILTER" < "$WORK/check_error.txt" >&2 || true
     fail "auto_whitelist: the posture CLI did not check the traffic (exit $rc). This action needs edamame_posture >= 2.0.3 (evaluate-custom-whitelists-from-file)."
   fi
 
@@ -656,7 +853,7 @@ teardown() {
   # sessions checked and a list of those not in the whitelist, nothing was
   # shown to conform, and the check counts as refused (never as zero sessions
   # and an empty list).
-  local verdict evaluated=0 non_conforming='[]' error="" documents
+  local verdict evaluated=0 non_conforming='[]' error="" documents name_matches=null
   documents=$(printf '%s' "$check" | jq -s 'length')
   if [[ "$documents" != "1" ]]; then
     error="the daemon's answer could not be read: it holds $documents JSON documents, not one"
@@ -670,6 +867,10 @@ teardown() {
   else
     evaluated=$(printf '%s' "$check" | jq -r '.evaluated')
     non_conforming=$(printf '%s' "$check" | jq -c '.non_conforming')
+    # How the destination names of the sessions matched by name were
+    # measured, recorded as reported (null from a daemon that does not
+    # report it). Nothing below reads it.
+    name_matches=$(printf '%s' "$check" | jq -c '.name_matches // null')
   fi
   local exceptions
   exceptions=$(printf '%s' "$non_conforming" | jq 'length')
@@ -713,7 +914,7 @@ teardown() {
     fi
   fi
 
-  local added='[]' added_count=0 total_after
+  local added='[]' added_count=0 removed_count=0 total_after
   if [[ "$learn" == "true" ]]; then
     # The learning call is read as the check is: a refusal from its first
     # line, any other answer whole: one JSON object, a success that carries
@@ -728,7 +929,7 @@ teardown() {
     fi
     if ! printf '%s' "$augment" | jq -e -s 'length == 1 and (.[0] | type == "object" and .success == true
         and (.whitelist | type == "object") and (.added | type == "array"))' >/dev/null 2>&1; then
-      cat "$WORK/augment_error.txt" >&2 || true
+      bash "$LOG_FILTER" < "$WORK/augment_error.txt" >&2 || true
       documents=$(printf '%s' "$augment" | jq -s 'length' 2>/dev/null || true)
       if is_integer "$documents" && ((documents > 1)); then
         reason="the daemon's answer could not be read: it holds $documents JSON documents, not one"
@@ -737,12 +938,17 @@ teardown() {
       elif printf '%s' "$augment" | jq -e -s 'length == 1 and (.[0] | type == "object" and .success == true)' >/dev/null 2>&1; then
         reason="the daemon's answer could not be read: it reports a success without the learned whitelist and the list of endpoints added"
       else
-        reason=$(printf '%s' "$augment" | jq -r -s 'if length == 1 and (.[0] | type == "object") then .[0].error // empty else empty end' 2>/dev/null || true)
+        reason=$(printf '%s' "$augment" | jq -r -s "$RECENT_RUNS_JQ"' if length == 1 and (.[0] | type == "object") then .[0].error // empty | log_text else empty end' 2>/dev/null || true)
       fi
       fail "auto_whitelist: learning from this job's traffic failed (exit $rc): $reason"
     fi
     printf '%s' "$augment" | jq '.whitelist' > "$WHITELIST.new"
     validate_whitelist_file "$WHITELIST.new" || fail "auto_whitelist: the learned whitelist has no custom_whitelist"
+    # What the learned whitelist no longer allows of the stored one: the
+    # learning call reports only what it added.
+    removed_count=$(removed_endpoints "$WHITELIST" "$WHITELIST.new" | jq 'length') ||
+      fail "auto_whitelist: the learned whitelist could not be compared with the stored one"
+    is_integer "$removed_count" || fail "auto_whitelist: the learned whitelist could not be compared with the stored one"
     mv "$WHITELIST.new" "$WHITELIST"
     added=$(printf '%s' "$augment" | jq -c '.added')
     added_count=$(printf '%s' "$added" | jq 'length')
@@ -757,12 +963,15 @@ teardown() {
   #    stays under it); enforcing runs keep their count. The two calls each
   #    read the daemon's session list, and a daemon that refreshes the list
   #    for each call reads it twice: an endpoint only the learning call saw
-  #    is new in this run all the same.
+  #    is new in this run all the same. A learning run whose whitelist no
+  #    longer allows an endpoint of the stored one is not stable, whatever it
+  #    added and whatever the threshold: the runs counted before it were
+  #    counted on a whitelist that allowed that endpoint.
   local run_stable=false next_mode next_reason
   if [[ "$verdict" != "refused" ]]; then
     iteration=$((iteration + 1))
     if [[ "$verdict" == "learning" ]]; then
-      if [[ "$first_run" != "true" ]]; then
+      if [[ "$first_run" != "true" ]] && ((removed_count == 0)); then
         if ((exceptions == 0 && added_count == 0)); then
           run_stable=true
         elif ((total_after > 0)) && jq -en --argjson added "$added_count" --argjson total "$total_after" --argjson threshold "$threshold" \
@@ -777,15 +986,28 @@ teardown() {
       fi
     fi
   fi
-  if ((stable_count >= consecutive)); then
-    next_mode=enforcing
-    next_reason=stable
-  elif ((iteration >= max_iterations)); then
-    next_mode=enforcing
-    next_reason=max_iterations
-  else
-    next_mode=learning
-    next_reason=learning
+  read -r next_mode next_reason <<< "$(mode_for "$iteration" "$stable_count" "$consecutive" "$max_iterations" "$unsettled")"
+
+  # What the last runs learned (recent_runs), for the warning of a whitelist
+  # that has not settled: a run that learned (learning or promoted) adds its
+  # counts and the endpoints it added; a run that learned nothing (enforcing,
+  # or refused) leaves the list as it was. The earlier runs and the
+  # endpoints come from files: the lists can pass what one argument may hold.
+  if [[ "$learn" == "true" ]]; then
+    if jq -c --slurpfile added "$ADDED" \
+      --argjson iteration "$iteration" --arg run_id "${GITHUB_RUN_ID:-}" \
+      --argjson outside "$exceptions" --argjson removed "$removed_count" \
+      --argjson runs "$RECENT_RUNS_KEPT" --argjson names "$RECENT_NAMES_KEPT" \
+      "$RECENT_RUNS_JQ"' (. + [{iteration: $iteration, run_id: $run_id, outside: $outside,
+          added: ($added[0] | length), removed: $removed,
+          names: [$added[0] | .[:$names][] | endpoint_label]}]) | recent_runs($runs; $names)' \
+      "$RECENT" > "$RECENT.next" 2>/dev/null && [[ -s "$RECENT.next" ]]; then
+      mv "$RECENT.next" "$RECENT"
+    else
+      # Informational only: the verdict and the counters stand without it.
+      log "The record of what the last runs added could not be updated; it is kept as it was."
+      rm -f "$RECENT.next"
+    fi
   fi
 
   # 4. State for the next run, and a record of this one.
@@ -797,6 +1019,8 @@ teardown() {
     --arg mode "$next_mode" \
     --arg mode_reason "$next_reason" \
     --arg last_verdict "$verdict" \
+    --argjson last_removed_count "$removed_count" \
+    --slurpfile recent_runs "$RECENT" \
     --arg updated_at "$(now_utc)" \
     --arg run_id "${GITHUB_RUN_ID:-}" \
     --arg run_attempt "${GITHUB_RUN_ATTEMPT:-}" \
@@ -806,7 +1030,9 @@ teardown() {
     --arg runner_arch "${RUNNER_ARCH:-}" \
     '{format: $format, artifact_name: $artifact_name, iteration: $iteration,
       stable_count: $stable_count, mode: $mode, mode_reason: $mode_reason,
-      last_verdict: $last_verdict, updated_at: $updated_at, run_id: $run_id,
+      last_verdict: $last_verdict, last_removed_count: $last_removed_count,
+      recent_runs: $recent_runs[0],
+      updated_at: $updated_at, run_id: $run_id,
       run_attempt: $run_attempt, workflow: $workflow, branch: $branch,
       runner_os: $runner_os, runner_arch: $runner_arch}' > "$STATE"
 
@@ -821,17 +1047,22 @@ teardown() {
     --argjson evaluated "$evaluated" \
     --slurpfile non_conforming "$NON_CONFORMING" \
     --slurpfile added "$ADDED" \
+    --argjson removed_count "$removed_count" \
     --argjson iteration "$iteration" \
     --argjson stable_count "$stable_count" \
     --argjson run_stable "$run_stable" \
     --arg next_mode "$next_mode" \
     --arg next_reason "$next_reason" \
     --argjson endpoints "$total_after" \
+    --slurpfile recent_runs "$RECENT" \
+    --argjson name_matches "$name_matches" \
     '{start_mode: $start_mode, start_reason: $start_reason, verdict: $verdict,
       error: (if $error == "" then null else $error end), evaluated: $evaluated,
-      non_conforming: $non_conforming[0], added: $added[0], iteration: $iteration,
+      non_conforming: $non_conforming[0], added: $added[0],
+      removed_count: $removed_count, iteration: $iteration,
       stable_count: $stable_count, run_stable: $run_stable,
-      next_mode: $next_mode, next_reason: $next_reason, endpoints: $endpoints}' > "$VERDICT"
+      next_mode: $next_mode, next_reason: $next_reason, endpoints: $endpoints,
+      recent_runs: $recent_runs[0], name_matches: $name_matches}' > "$VERDICT"
 
   set_env AUTO_WHITELIST_VERDICT "$verdict"
   set_env AUTO_WHITELIST_ITERATION "$iteration"
@@ -839,13 +1070,90 @@ teardown() {
   set_env AUTO_WHITELIST_NEXT_MODE "$next_mode"
   # A refused check changes nothing; upload only when there is a state to
   # carry (a refused first run has none).
+  local upload=true
   if [[ "$verdict" == "refused" && "$first_run" == "true" ]]; then
-    set_env AUTO_WHITELIST_UPLOAD false
-  else
-    set_env AUTO_WHITELIST_UPLOAD true
+    upload=false
   fi
+  set_env AUTO_WHITELIST_UPLOAD "$upload"
 
   report "$name" "$past_retention"
+  if [[ "$upload" == "true" ]]; then
+    check_pool_collision "$name"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# pool collision
+# ---------------------------------------------------------------------------
+
+# Jobs of one workflow run that name the same pool (matrix legs with one
+# runs-on label, OS and architecture under one auto_whitelist_artifact_name)
+# upload one artifact name, and each upload replaces the one before it: the
+# last job to finish writes the whitelist and its state, and what the other
+# jobs learned is lost. check_pool_collision NAME warns when this run already
+# holds an artifact NAME that another job uploaded.
+#
+# This job uploads its own after this step, so in the run's first attempt
+# every artifact NAME of the run is another job's. In a later attempt the
+# artifact this job uploaded in an earlier attempt is still listed: only the
+# artifacts created since this attempt started count, and an artifact another
+# job uploaded in an earlier attempt is not seen. Two jobs that check before
+# either has uploaded do not see each other either.
+#
+# Two more limits. A job that runs this teardown twice (two calls of the
+# action with auto_whitelist in one job) finds its own first upload at the
+# second and warns about it as another job's. Runs of the workflow that
+# overlap (two pushes, a schedule beside a dispatch) are not seen: each
+# uploads into its own run, the next run takes the newest of their
+# artifacts, and what the other run learned is lost without a warning.
+#
+# The check only reads, and it changes nothing: an error is a warning about
+# the check, never a failure of the job.
+check_pool_collision() {
+  local name="$1" errfile="$WORK/gh_collision_error.txt"
+  local run_id="${GITHUB_RUN_ID:-}" attempt="${GITHUB_RUN_ATTEMPT:-1}"
+  local encoded listing attempt_json since="" found count newest
+  [[ -n "$run_id" ]] || return 0
+  encoded=$(jq -rn --arg v "$name" '$v|@uri')
+  if ! listing=$(gh api --paginate \
+    "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts?name=${encoded}&per_page=100" 2>"$errfile"); then
+    collision_check_failed "listing this run's artifacts named $name" "$errfile"
+    return 0
+  fi
+  if is_integer "$attempt" && ((10#$attempt > 1)); then
+    if ! attempt_json=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/attempts/${attempt}" 2>"$errfile"); then
+      collision_check_failed "reading when attempt $attempt of this run started" "$errfile"
+      return 0
+    fi
+    since=$(printf '%s' "$attempt_json" | jq -r '.run_started_at // empty' 2>/dev/null || true)
+    if ! is_utc_time "$since"; then
+      printf '%s\n' "the answer holds no start time (run_started_at)" > "$errfile"
+      collision_check_failed "reading when attempt $attempt of this run started" "$errfile"
+      return 0
+    fi
+  fi
+  # The listing asks for NAME only; the name is compared here as well.
+  if ! found=$(printf '%s' "$listing" | jq -s -c --arg name "$name" --arg since "$since" '
+      [ .[] | .artifacts[]? | select(.name == $name and .expired != true)
+        | select($since == "" or (((.created_at // "") | .[0:19]) >= ($since | .[0:19]))) ]
+      | sort_by(.created_at)' 2>"$errfile"); then
+    collision_check_failed "reading this run's artifact listing" "$errfile"
+    return 0
+  fi
+  count=$(printf '%s' "$found" | jq 'length')
+  ((count > 0)) || return 0
+  newest=$(printf '%s' "$found" | jq -r '.[-1].created_at // "?"')
+  warn "auto_whitelist: this workflow run already holds artifact $name, uploaded by another job at $newest. Jobs that share a pool name overwrite each other's artifact: the last upload wins, and what the other jobs learned is lost. Give each job and matrix leg its own auto_whitelist_artifact_name (README, \"Artifact naming (runner pools)\")."
+  summary "Another job of this workflow run already uploaded artifact \`$name\` at $newest: jobs that share a pool name overwrite each other's whitelist and state, and the last upload wins. See the README, \"Artifact naming (runner pools)\"."
+  summary ""
+}
+
+# collision_check_failed WHAT ERRFILE: the pool collision check could not
+# run; say so and go on.
+collision_check_failed() {
+  local detail
+  detail=$(tr '\n' ' ' < "$2" 2>/dev/null | cut -c1-300 | sed 's/ *$//' || true)
+  warn "auto_whitelist: could not check whether another job of this workflow run uploaded the same artifact ($1 failed: ${detail:-no detail}). The check is skipped; the job's result is not changed."
 }
 
 # "2 h 13 min" for a number of seconds.
@@ -855,12 +1163,13 @@ hours_minutes() { printf '%s h %s min' "$(($1 / 3600))" "$((($1 % 3600) / 60))";
 # setup was, given only when that is longer than the daemon keeps a session.
 report() {
   local name="$1" past_retention="${2:-}"
-  local verdict start_mode evaluated exceptions added_count next_mode next_reason stable_count iteration endpoints
+  local verdict start_mode evaluated exceptions added_count removed_count next_mode next_reason stable_count iteration endpoints
   verdict=$(jq -r '.verdict' "$VERDICT")
   start_mode=$(jq -r '.start_mode' "$VERDICT")
   evaluated=$(jq -r '.evaluated' "$VERDICT")
   exceptions=$(jq '.non_conforming | length' "$VERDICT")
   added_count=$(jq '.added | length' "$VERDICT")
+  removed_count=$(jq -r '.removed_count' "$VERDICT")
   next_mode=$(jq -r '.next_mode' "$VERDICT")
   next_reason=$(jq -r '.next_reason' "$VERDICT")
   stable_count=$(jq -r '.stable_count' "$VERDICT")
@@ -870,8 +1179,12 @@ report() {
   log ""
   log "=== Auto-whitelist ($name) ==="
   log "Started: $start_mode. Egress sessions checked: $evaluated. Not in the whitelist: $exceptions."
+  # Every field of these lines comes from the daemon's answer or the
+  # learning call: each goes through log_safe, and each line starts with
+  # "  - " (RECENT_RUNS_JQ).
   if ((exceptions > 0)); then
-    jq -r '.non_conforming[] | "  \(.protocol) \(.dst_domain // "(no name)") \(.dst_ip):\(.dst_port) process=\(.process // "?") AS\(.as_number // "?") \(.as_owner // "")"' "$VERDICT"
+    jq -r "$RECENT_RUNS_JQ"' .non_conforming[]
+      | "  - \(.protocol | field("?")) \(.dst_domain | field("(no name)")) \(.dst_ip | field("?")):\(.dst_port | field("?")) process=\(.process | field("?")) AS\(.as_number | field("?")) \(.as_owner | field(""))"' "$VERDICT"
   fi
   if [[ -n "$past_retention" ]]; then
     warn "auto_whitelist: this job's setup was $(hours_minutes "$past_retention") before the check. The traffic of this job that ended more than 2 hours before the check may not have been checked or learned: the daemon's session list keeps a session for about 2 hours after its last packet, whether or not it is in the whitelist, and a host past 100,000 sessions drops some earlier. The result covers the sessions the daemon still held."
@@ -883,22 +1196,41 @@ report() {
       warn "auto_whitelist: $added_count endpoint(s) PROMOTED into the enforced whitelist without review (promote_exceptions=true). Review them in auto_whitelist_added.json of artifact $name."
       ;;
     learning) log "Result: learning. Added $added_count endpoint(s); the whitelist now holds $endpoints." ;;
-    refused) log "Result: NOT CERTIFIED: $(jq -r '.error' "$VERDICT")" ;;
+    refused) log "Result: NOT CERTIFIED: $(jq -r "$RECENT_RUNS_JQ"' .error // "unknown error" | log_text' "$VERDICT")" ;;
   esac
+  if [[ "$verdict" == "learning" || "$verdict" == "promoted" ]]; then
+    if [[ "$verdict" == "learning" ]] && ((removed_count > 0)); then
+      log "Endpoints of the stored whitelist the learned one no longer allows: $removed_count. This run is not counted as stable."
+    else
+      log "Endpoints of the stored whitelist the learned one no longer allows: $removed_count."
+    fi
+  fi
   if ((added_count > 0)); then
     log "Added:"
-    jq -r '.added[] | "  \(.protocol // "?") \(.domain // (.domains // [] | join(",")) // "") \(.ip // ((.ips // []) | join(","))) ports=\(.port // ((.ports // []) | tostring)) \(if .unresolved_only then "AS\(.as_number) (unnamed traffic only)" else "" end)"' "$VERDICT"
+    jq -r "$RECENT_RUNS_JQ"' .added[]
+      | ([(.domain // empty), (if (.domains | type) == "array" then .domains[] else empty end)] | map(log_safe) | join(",")) as $named
+      | ([(.ip // empty), (if (.ips | type) == "array" then .ips[] else empty end)] | map(log_safe) | join(",")) as $addressed
+      | (if .port != null then (.port | log_safe)
+         elif (.ports | type) == "array" then (.ports | map(if type == "object" then "\(.start)-\(.end)" else tostring end | log_safe) | join(","))
+         else "" end) as $ports
+      | "  - \(.protocol | field("?")) \($named) \($addressed) ports=\($ports) \(if .unresolved_only then "AS\(.as_number | field("?")) (unnamed traffic only)" else "" end)"' "$VERDICT"
   fi
+  local consecutive max_iterations
+  consecutive=$(jq -r '.stability_consecutive_runs' "$CONFIG")
+  max_iterations=$(jq -r '.max_iterations' "$CONFIG")
   if [[ "$verdict" != "refused" ]]; then
     if [[ "$next_mode" == "enforcing" && "$start_mode" == "learning" ]]; then
       if [[ "$next_reason" == "stable" ]]; then
         log "The whitelist is settled ($stable_count consecutive runs without a new endpoint): the next run ENFORCES it."
       else
-        warn "auto_whitelist: $iteration learning runs without settling; the next run enforces the whitelist as it stands."
+        warn "auto_whitelist: $iteration learning runs without settling; the next run enforces the whitelist as it stands (auto_whitelist_unsettled: enforce)."
       fi
     elif [[ "$next_mode" == "learning" ]]; then
-      log "Next run: learning ($stable_count/$(jq -r '.stability_consecutive_runs' "$CONFIG") consecutive runs without a new endpoint)."
+      log "Next run: learning ($stable_count/$consecutive consecutive runs without a new endpoint)."
     fi
+  fi
+  if [[ "$verdict" != "refused" && "$next_reason" == "unsettled" ]]; then
+    unsettled_warning "$iteration" "$max_iterations" "$stable_count" "$consecutive"
   fi
 
   summary "### EDAMAME auto-whitelist: $verdict"
@@ -918,6 +1250,108 @@ report() {
   if ((added_count > 0)); then
     summary "$added_count endpoint(s) added to the whitelist (\`auto_whitelist_added.json\` in the artifact)."
   fi
+  if ((removed_count > 0)); then
+    summary "$removed_count endpoint(s) of the stored whitelist no longer allowed by the learned one."
+  fi
+  if [[ "$verdict" != "refused" && "$next_reason" == "unsettled" ]]; then
+    summary ""
+    unsettled_summary "$iteration" "$max_iterations" "$stable_count" "$consecutive"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# a whitelist that has not settled
+# ---------------------------------------------------------------------------
+
+# With auto_whitelist_unsettled: learn, a whitelist that has not settled
+# after auto_whitelist_max_iterations runs is not enforced: every run after
+# that learns, and says so in a warning and in the job summary, with what the
+# last runs added (recent_runs in the verdict, oldest first). The warning is
+# one line: the counts of every run kept, and at most RECENT_NAMES_SHOWN of
+# the endpoints they added, the newest run's first, each once.
+
+# unsettled_warning ITERATION MAX_ITERATIONS STABLE_COUNT CONSECUTIVE
+unsettled_warning() {
+  local iteration="$1" max_iterations="$2" stable_count="$3" consecutive="$4"
+  local runs counts total uncounted shown names named="" quiet busy
+  runs=$(jq '.recent_runs | length' "$VERDICT")
+  counts=$(jq -r '[.recent_runs[] | (.added // "?") | tostring] | join(", ")' "$VERDICT")
+  # A run kept without a number of endpoints added (a state edited by hand,
+  # or damaged) is shown as "?": it is not read as one that added nothing.
+  total=$(jq '[.recent_runs[] | .added | numbers] | add // 0' "$VERDICT")
+  uncounted=$(jq '[.recent_runs[] | select((.added | type) != "number")] | length' "$VERDICT")
+  # The runs that saw nothing outside the whitelist and removed nothing, and
+  # those that saw something or removed something (a run recorded without
+  # its counts is neither).
+  quiet=$(jq '[.recent_runs[] | select(.outside == 0 and .removed == 0)] | length' "$VERDICT")
+  busy=$(jq '[.recent_runs[] | select((.outside // 0) > 0 or (.removed // 0) > 0)] | length' "$VERDICT")
+  names=$(jq -r --argjson max "$RECENT_NAMES_SHOWN" "$RECENT_RUNS_JQ"'
+    reduce (.recent_runs | reverse | .[] | .names[]) as $n ([]; if any(.[]; . == $n) then . else . + [$n] end)
+    | .[:$max] | map(log_safe) | join(", ")' "$VERDICT")
+  shown=$(jq --argjson max "$RECENT_NAMES_SHOWN" '
+    reduce (.recent_runs | reverse | .[] | .names[]) as $n ([]; if any(.[]; . == $n) then . else . + [$n] end)
+    | .[:$max] | length' "$VERDICT")
+  # The names, when some are kept: with none, the counts say it all.
+  if ((shown > 0)); then
+    named=" ($names"
+    if ((total > shown)); then
+      named+=", and $((total - shown)) more additions"
+    fi
+    named+=")"
+  fi
+  local what
+  if ((runs == 0)); then
+    what="No record of what the last runs added is kept yet."
+  elif ((total == 0 && uncounted == 0)); then
+    if ((quiet == runs)); then
+      what="The last $runs run(s) saw nothing new and added nothing."
+    else
+      local detail="" unknown=$((runs - quiet - busy))
+      ((quiet == 0)) || detail="$quiet saw nothing new"
+      if ((busy > 0)); then
+        detail="${detail:+$detail, }$busy saw endpoints outside the whitelist or removed endpoints from it"
+      fi
+      if ((unknown > 0)); then
+        detail="${detail:+$detail, }$unknown carry no record of what they saw"
+      fi
+      what="The last $runs run(s) added nothing: $detail."
+    fi
+  else
+    what="What the last $runs run(s) added, oldest first: $counts endpoint(s)$named."
+    if ((uncounted > 0)); then
+      what+=" A ? is a run whose count was not recorded."
+    fi
+  fi
+  warn "auto_whitelist: the whitelist has not settled after $iteration runs (auto_whitelist_max_iterations: $max_iterations). It keeps learning and is not enforced: a new endpoint does not fail the job until $consecutive consecutive runs see nothing new (now $stable_count/$consecutive). $what To enforce it as it stands, set auto_whitelist_unsettled: enforce (README, \"A whitelist that does not settle\")."
+  if ((runs > 0)); then
+    log "What the last runs added (oldest first):"
+    jq -r "$RECENT_RUNS_JQ"' .recent_runs[] | "  iteration \(.iteration // "?") (run \(.run_id // "?" | log_safe)): \(.outside // "?") outside the whitelist, \(.added // "?") added, \(.removed // "?") removed\(if (.names | length) > 0 then ": " + (.names | map(log_safe) | join(", ")) else "" end)\(if ((.added // 0) > (.names | length)) then " ... and \((.added // 0) - (.names | length)) more" else "" end)"' "$VERDICT"
+  fi
+}
+
+# unsettled_summary ITERATION MAX_ITERATIONS STABLE_COUNT CONSECUTIVE: the
+# same in the job summary, with a row per run kept. A name is shown in a code
+# span: a backtick in it becomes ', and | is escaped for the table.
+unsettled_summary() {
+  local iteration="$1" max_iterations="$2" stable_count="$3" consecutive="$4"
+  summary "**The whitelist has not settled after $iteration runs** (\`auto_whitelist_max_iterations\`: $max_iterations). It keeps learning and is not enforced: a new endpoint does not fail the job until $consecutive consecutive runs see nothing new (now $stable_count/$consecutive). To enforce it as it stands, set \`auto_whitelist_unsettled: enforce\`."
+  summary ""
+  if [[ "$(jq '.recent_runs | length' "$VERDICT")" == "0" ]]; then
+    summary "No record of what the last runs added is kept yet."
+    return 0
+  fi
+  summary "What the last runs added (oldest first):"
+  summary ""
+  summary "| Iteration | Run | Outside | Added | Removed | Endpoints added |"
+  summary "|---|---|---|---|---|---|"
+  jq -r --argjson max "$RECENT_NAMES_SHOWN" '
+    def cell: gsub("`"; "'"'"'") | gsub("[|]"; "\\|");
+    .recent_runs[]
+    | (.names[:$max] | map("`" + cell + "`") | join(", ")) as $shown
+    | ((.added // 0) - ([(.names | length), $max] | min)) as $more
+    | "| \(.iteration // "?") | \(.run_id // "?" | cell) | \(.outside // "?") | \(.added // "?") | \(.removed // "?") | \($shown)\(if $more > 0 then " and \($more) more" else "" end) |"' \
+    "$VERDICT" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+  summary ""
 }
 
 # ---------------------------------------------------------------------------
@@ -941,7 +1375,7 @@ finalize() {
       exit 1
       ;;
     refused)
-      fail "auto_whitelist: this job's traffic could not be checked against the whitelist: $(jq -r '.error' "$VERDICT"). Nothing is certified."
+      fail "auto_whitelist: this job's traffic could not be checked against the whitelist: $(jq -r "$RECENT_RUNS_JQ"' .error // "unknown error" | log_text' "$VERDICT"). Nothing is certified."
       ;;
     *) return 0 ;;
   esac

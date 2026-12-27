@@ -2,7 +2,8 @@
 
 ## Auto-whitelist lifecycle
 
-- `test_auto_whitelist_feature.sh`: drives `.github/workflows/test_auto_whitelist_feature.yml` across multiple runs and checks artifact/state progression.
+- `test_auto_whitelist_feature.sh`: drives `.github/workflows/test_auto_whitelist_feature.yml` across multiple runs and checks artifact/state progression. Each run of it learns a pool of its own (`test-auto-whitelist-feature-<branch>-<run id>-<attempt>`, any character of the branch name other than a letter, a digit, `.`, `_` or `-` written `-`; the feature workflow refuses any other pool), and its job summary lists the iterations and, for the enforcing run, why it enforced and the sessions outside the whitelist other than the gist fetch.
+- `test_auto_whitelist_logic.sh`: deterministic tests with stub `gh` and posture CLIs: `scripts/auto_whitelist.sh`, the action's steps that warn when a custom whitelist replaces a named one (`scripts/whitelist_replaced.sh`), the orchestrator above and the feature workflow's check of its pool.
 - `test_auto_whitelist_runner.yml`: long-running runner-pool validation (see README **Artifact naming (runner pools)** for the recommended `auto_whitelist_artifact_name` convention in production workflows).
 
 Production workflows should set `auto_whitelist_artifact_name` from the job's `runs-on` label (for example `edamame-auto-whitelist-${{ matrix.runs-on }}`), not the default single-repo bucket or `runner.os` alone. Details: [README — Automated Whitelist Lifecycle](../README.md#artifact-naming-runner-pools).

@@ -15,9 +15,47 @@ jobs:
     name: Step expression length
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - run: python -m pip install --quiet pyyaml
       - run: python scripts/check_expression_length.py action.yml .github/workflows/*.yml
+      # Every continue-on-error carries a `# soft: <class>, <reason>` line
+      # (diagnostic, judged-elsewhere or matrix-experimental); a
+      # judged-elsewhere step needs a later step or job that fails on its
+      # outcome. A gate made soft without one looks green when it failed.
+      - name: Check soft (continue-on-error) steps
+        run: |
+          python -m unittest discover -s ci -p 'test_soft_step_lint.py'
+          python ci/soft_step_lint.py
+
+      # What the action prints of the daemon logs and hands on for an upload
+      # goes through scripts/print_logs.sh and its sanitizer copy.
+      - name: Test the log dump sanitizer
+        run: bash tests/test_print_logs.sh
+
+  # A job of its own: it reads the network, and it fails while a change to
+  # the sanitizer has landed in one repository and not yet in the other
+  # (posture's first: an action change that lands before it stays red until
+  # posture's lands and the run is retried). Neither holds the lints above.
+  sanitizer-copy:
+    name: The sanitizer copy is edamame_posture's
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      # The copy is edamame_posture's tests/common/sanitize_logs.py, whose
+      # tests cover the code: compared as code with posture's copy on the
+      # same-named branch ($GITHUB_HEAD_REF, else $GITHUB_REF_NAME), else on
+      # main (the public raw file, no token).
+      - name: The sanitizer copy is edamame_posture's
+        run: |
+          python -m unittest discover -s ci -p 'test_sanitizer_copy_check.py'
+          python ci/sanitizer_copy_check.py

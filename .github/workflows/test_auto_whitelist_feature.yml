@@ -13,6 +13,13 @@ name: Test Auto-Whitelist Feature
 # Every assertion reads the action's own record
 # ($RUNNER_TEMP/edamame-auto-whitelist/auto_whitelist_verdict.json): no
 # counting of log lines.
+#
+# The pool (auto_whitelist_artifact_name) is the dispatcher's: the lifecycle
+# test passes one per run of its own, so an iteration that outlives a
+# cancelled test writes a pool no later test reads. Without the input, the
+# pool is test-auto-whitelist-feature-<branch>. A pool with another character
+# than a letter, a digit, ".", "_" or "-" stops the run before anything reads
+# it.
 
 on:
   workflow_dispatch:
@@ -22,14 +29,22 @@ on:
         required: false
         default: '1'
         type: string
+      pool:
+        description: 'Whitelist pool (auto_whitelist_artifact_name); empty: test-auto-whitelist-feature-<branch>'
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+# The job only reads the run and artifact APIs (wait_for_api, auto_whitelist);
+# test_auto_whitelist_runner.yml, which dispatches it and deletes artifacts,
+# keeps actions: write.
 permissions:
   contents: read
-  actions: write
+  actions: read
 
 jobs:
   test-auto-whitelist:
@@ -38,16 +53,38 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      # The pool becomes an artifact name and goes to the action's
+      # environment: take only the characters the lifecycle test puts in it.
+      - name: Check the pool input
+        env:
+          POOL: ${{ inputs.pool }}
+        run: |
+          if [[ -n "$POOL" && ! "$POOL" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::The pool input may hold only letters, digits, '.', '_' and '-'."
+            exit 1
+          fi
 
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # No script takes an inline expression: the inputs, the branch and the
+      # step results reach them through the step's env. (The job's name above
+      # is a display name, not a script.)
       - name: "Show iteration info"
+        env:
+          POOL: ${{ inputs.pool || format('test-auto-whitelist-feature-{0}', github.ref_name) }}
+          ITERATION: ${{ inputs.iteration }}
+          BRANCH: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           echo "========================================"
-          echo "  AUTO-WHITELIST TEST - ITERATION ${{ inputs.iteration }}"
+          echo "  AUTO-WHITELIST TEST - ITERATION $ITERATION"
           echo "========================================"
-          echo "  Branch: ${{ github.ref_name }}"
-          echo "  Run ID: ${{ github.run_id }}"
+          echo "  Branch: $BRANCH"
+          echo "  Run ID: $RUN_ID"
+          echo "  Pool:   $POOL"
           echo "========================================"
 
       # PHASE 1: Setup
@@ -62,14 +99,18 @@ jobs:
           network_scan: true
           packet_capture: true
           auto_whitelist: true
-          auto_whitelist_artifact_name: test-auto-whitelist-feature-${{ github.ref_name }}
+          auto_whitelist_artifact_name: ${{ inputs.pool || format('test-auto-whitelist-feature-{0}', github.ref_name) }}
           # Few runs: the lifecycle test has to end in an enforcing run within
           # ~8 iterations. GitHub's own hosted-runner traffic (rotating result
           # storage accounts, regional hosts) keeps some runs from being clean,
           # so the whitelist may be enforced by max_iterations rather than by
-          # stability; the verdict records which.
+          # stability; the verdict records which. That needs
+          # auto_whitelist_unsettled: enforce: with the default (learn) a
+          # whitelist that has not settled keeps learning and the test would
+          # never reach its enforcing run.
           auto_whitelist_stability_consecutive_runs: "2"
           auto_whitelist_max_iterations: "6"
+          auto_whitelist_unsettled: "enforce"
 
       - name: "Mode decided at setup"
         id: mode
@@ -85,6 +126,8 @@ jobs:
       # PHASE 2: Generate traffic
       - name: "Generate test traffic"
         shell: bash
+        env:
+          ITERATION: ${{ inputs.iteration }}
         run: |
           echo "--- GENERATING TRAFFIC ---"
           echo -n "api.github.com/zen: "
@@ -94,7 +137,7 @@ jobs:
           echo -n "registry.npmjs.org/-/ping: "
           curl -s --max-time 10 https://registry.npmjs.org/-/ping > /dev/null && echo "OK" || echo "FAIL"
 
-          iteration="${{ inputs.iteration }}"
+          iteration="$ITERATION"
           if ! [[ "$iteration" =~ ^[0-9]+$ ]]; then
             echo "Invalid iteration value: $iteration"
             exit 1
@@ -125,15 +168,19 @@ jobs:
         uses: ./
         with:
           dump_sessions_log: true
+        # soft: judged-elsewhere, 'Assert iteration outcome' fails the job on its outcome
         continue-on-error: true
 
       - name: "Assert iteration outcome"
         if: always()
         shell: bash
+        env:
+          MODE: ${{ steps.mode.outputs.mode }}
+          DUMP_OUTCOME: ${{ steps.dump_sessions.outcome }}
         run: |
           set -euo pipefail
-          mode="${{ steps.mode.outputs.mode }}"
-          dump_outcome="${{ steps.dump_sessions.outcome }}"
+          mode="$MODE"
+          dump_outcome="$DUMP_OUTCOME"
           verdict_file="$EDAMAME_AUTO_WHITELIST_DIR/auto_whitelist_verdict.json"
           whitelist_file="$EDAMAME_AUTO_WHITELIST_DIR/auto_whitelist.json"
           if [[ ! -f "$verdict_file" ]]; then
@@ -190,4 +237,5 @@ jobs:
         uses: ./
         with:
           stop: true
+        # soft: diagnostic, teardown of the posture daemon
         continue-on-error: true

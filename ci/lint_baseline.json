@@ -1,0 +1,22 @@
+{
+  "format": 1,
+  "note": "Findings per file and code (ci/lint_ratchet.py). Lower them with: python3 ci/lint_ratchet.py update",
+  "severity": "warning",
+  "shellcheck_version": "0.11.0",
+  "actionlint_version": "1.7.12",
+  "shellcheck_total": 4,
+  "shellcheck": {
+    "tests/run_adversarial_lima.sh": {
+      "SC2034": 1
+    },
+    "tests/test_print_logs.sh": {
+      "SC2034": 3
+    }
+  },
+  "actionlint_total": 1,
+  "actionlint": {
+    ".github/workflows/CVE-2025-30066.yml": {
+      "shellcheck:SC2166": 1
+    }
+  }
+}
