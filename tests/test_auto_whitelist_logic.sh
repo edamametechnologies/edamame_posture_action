@@ -29,6 +29,20 @@ trap 'rm -rf "$BASE_TMP"' EXIT
 # equal on every OS. pipefail keeps jq's exit status (jq -e).
 jq() { command jq "$@" | tr -d '\r'; }
 
+# A carriage return, for the tests that look for one. Git Bash drops the \r of
+# a $'\r' written inside "$( )", and an empty pattern matches every line.
+CR=$'\r'
+
+# same_lines FILE FILE: the files are the same, byte for byte. On Windows the
+# awk and sed of Git Bash write a CR LF line end as LF: there a CR at the end
+# of a line does not count, and one inside a line still does.
+same_lines() {
+  case "$OSTYPE" in
+    msys*|cygwin*) cmp -s <(sed "s/$CR*\$//" "$1") <(sed "s/$CR*\$//" "$2") ;;
+    *) cmp -s "$1" "$2" ;;
+  esac
+}
+
 PASSED=0
 FAILED=0
 FAILURES=()
@@ -1159,7 +1173,7 @@ scenario_every_logged_field_is_data() {
   check "teardown succeeds" eq "$?" 0
   check "learning, not settled" eq "$(jqf '.next_mode + "/" + .next_reason' auto_whitelist_verdict.json)" "learning/unsettled"
   check "no line the runner would act on" eq "$(forged_commands "$CASE_DIR/teardown.out")" 0
-  check "no carriage return" eq "$(LC_ALL=C grep -c $'\r' "$CASE_DIR/teardown.out")" 0
+  check "no carriage return" eq "$(LC_ALL=C grep -c "$CR" "$CASE_DIR/teardown.out")" 0
   check "outside: every field shown, neutralized" file_has_text "$CASE_DIR/teardown.out" \
     "  - TCP?::error::proto ::warning::dom 1.2.3.4?::error::ip:443???error?port process=???group?proc AS?0A::error::as own?::error::owner"
   check "outside: empty fields shown as ?" file_has_text "$CASE_DIR/teardown.out" \
@@ -1214,7 +1228,7 @@ scenario_error_texts_reach_the_log_as_data() {
   check "no check: the action's error" file_has_text "$CASE_DIR/teardown.out" "::error::auto_whitelist: the posture CLI did not check the traffic"
   check "no check: no line the runner would act on" eq "$(forged_commands "$CASE_DIR/teardown.out")" 0
   check "no check: every line of the error output is shown" eq "$(grep -cxF -e "Error: ## [error]x" -e ": :error::forged" \
-    -e $'  \t: :warning::w' -e $'cr\r: :error::c' -e "plain" "$CASE_DIR/teardown.out")" 5
+    -e $'  \t: :warning::w' -e "cr$CR: :error::c" -e "plain" "$CASE_DIR/teardown.out")" 5
 
   new_case error_texts_reach_the_log_as_data_learning
   one_eligible 4 2
@@ -2339,7 +2353,7 @@ scenario_log_filter_neutralizes_commands_only() {
   printf 'nul?## [error]after\n?::error::nul-start\n' >> "$want"
   bash "$ROOT/scripts/log_filter.sh" < "$in" > "$out"
   check "the filter exits 0" eq "$?" 0
-  check "the output is the input with the commands neutralized" cmp -s "$out" "$want"
+  check "the output is the input with the commands neutralized" same_lines "$out" "$want"
   check "no line the runner would act on" eq "$(forged_commands "$out")" 0
   printf 'no new line at the end' | bash "$ROOT/scripts/log_filter.sh" > "$out"
   printf 'no new line at the end\n' > "$want"
@@ -2390,7 +2404,7 @@ scenario_log_filter_writes_the_same_under_mawk() {
     check "$kind: no line the runner would act on" eq "$(forged_commands "$CASE_DIR/$kind.out")" 0
   done
   check "the input has lines the runner would act on" between "$(forged_commands "$in")" 100 4000
-  check "the same bytes come out" cmp -s "$CASE_DIR/mawk.out" "$CASE_DIR/other.out"
+  check "the same bytes come out" same_lines "$CASE_DIR/mawk.out" "$CASE_DIR/other.out"
   check "the long line is whole" eq "$(grep -a -c "^${long}## \[error\]${long}\$" "$CASE_DIR/mawk.out")" 1
   check "perl only in place of mawk" no_file "$CASE_DIR/other.perl"
   if [[ -n "$perl_path" ]]; then
@@ -2503,10 +2517,13 @@ STUB
   check "logs: no forged line the runner would act on" eq "$(forged_shown "$CASE_DIR/collect_logs.out")" 0
   check "logs: the secret is not shown" file_lacks "$CASE_DIR/collect_logs.out" S3CRET-FAKE
   if python_for_the_sanitizer; then
-    check "logs: the lines are shown, neutralized and masked" eq "$(grep -cxF -e $'2026-12-10 INFO session to ## [error]x.example.com\r' \
-      -e $': :error::forged-log-line\r' -e $'2026-12-10 DEBUG header Authorization: Bearer [REDACTED]\r' \
-      -e $'2026-12-10 INFO done\r' "$CASE_DIR/collect_logs.out")" 4
-    check "logs: the copy is the daemon's file, masked and not filtered" cmp -s "$dest/edamame_posture_4242.2026-12-10" "$CASE_DIR/log.want"
+    # The CR of the file's CR LF line ends, where the filter's awk keeps it.
+    local eol="$CR"
+    case "$OSTYPE" in msys*|cygwin*) eol="" ;; esac
+    check "logs: the lines are shown, neutralized and masked" eq "$(grep -cxF -e "2026-12-10 INFO session to ## [error]x.example.com$eol" \
+      -e ": :error::forged-log-line$eol" -e "2026-12-10 DEBUG header Authorization: Bearer [REDACTED]$eol" \
+      -e "2026-12-10 INFO done$eol" "$CASE_DIR/collect_logs.out")" 4
+    check "logs: the copy is the daemon's file, masked and not filtered" same_lines "$dest/edamame_posture_4242.2026-12-10" "$CASE_DIR/log.want"
   else
     check "logs, no Python 3: the step says the copies are not kept" file_has_text "$CASE_DIR/collect_logs.out" \
       "::warning::the daemon logs could not be sanitized; they are not kept for upload"
@@ -3401,7 +3418,7 @@ scenario_named_whitelist_replaced_in_a_later_call_warns() {
 # one_warning_line FILE: FILE holds one line, a ::warning::, and no CR (the
 # runner reads a lone CR as the end of a line too).
 one_warning_line() {
-  [[ "$(grep -c . "$1")" == 1 && "$(grep -c $'\r' "$1")" == 0 ]] && grep -q '^::warning::' "$1"
+  [[ "$(grep -c . "$1")" == 1 && "$(grep -c "$CR" "$1")" == 0 ]] && grep -q '^::warning::' "$1"
 }
 
 # whitelist_replaced.sh prints values the workflow passes (a custom
