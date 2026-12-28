@@ -12,6 +12,12 @@ README "Pinning" section.
 
 ## [Unreleased]
 
+### Fixed
+
+- On a self-hosted Windows runner whose `PATH` lists the Windows tools first,
+  the daemon's logs were reported as "No logs found" and not collected
+  (`display_logs`): the action ran Windows' `find.exe`.
+
 ## [1.3.0] - 2026-12-27
 
 ### Added

@@ -33,6 +33,14 @@ check "no fake secret is printed" '[[ "$out" != *S3CRET-FAKE* && "$out" != *ghp_
 check "a file that is not a log is not printed" '[[ "$out" != *unrelated.txt* ]]'
 check "--maxdepth bounds the walk" '[[ "$out" != *deeper* ]]'
 
+# A self-hosted Windows runner can have Windows' find.exe first on PATH.
+winfind="$work/winfind"
+mkdir -p "$winfind"
+printf '#!/bin/sh\necho "FIND: Parameter format not correct" >&2\nexit 2\n' > "$winfind/find"
+chmod +x "$winfind/find"
+out="$(PATH="$winfind:$PATH" bash "$script" --maxdepth 1 "$logs")"
+check "with find.exe first on PATH the log is still printed" '[[ "$out" == *"INFO plain line"* && "$out" != *"No logs found"* ]]'
+
 all="$(bash "$script" --all "$logs")"
 check "--all prints every file, masked" '[[ "$all" == *unrelated.txt* && "$all" != *S3CRET-FAKE* && "$all" != *ghp_FAKE* ]]'
 

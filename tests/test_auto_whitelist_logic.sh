@@ -228,6 +228,14 @@ STUB
   chmod +x "$bin"/*
 }
 
+# windows_find DIR: a stand-in for Windows' find.exe, which a self-hosted
+# Windows runner can have first on PATH: it takes none of find's options.
+windows_find() {
+  mkdir -p "$1"
+  printf '#!/usr/bin/env bash\necho "FIND: Parameter format not correct" >&2\nexit 2\n' > "$1/find"
+  chmod +x "$1/find"
+}
+
 # Fresh scenario directories and environment.
 new_case() {
   CASE_DIR="$BASE_TMP/$1"
@@ -2510,8 +2518,9 @@ STUB
     "2026-12-10 INFO done" > "$logs/edamame_posture_4242.2026-12-10"
   sed 's/S3CRET-FAKE/[REDACTED]/' "$logs/edamame_posture_4242.2026-12-10" > "$CASE_DIR/log.want"
   step_body "Collect EDAMAME daemon logs if requested" > "$CASE_DIR/collect_logs.sh"
+  windows_find "$CASE_DIR/windows_find"
   env HOME="$CASE_DIR/home" RUNNER_TEMP="$CASE_DIR/runner_temp" RUNNER_OS=Windows GITHUB_ENV="$CASE_DIR/github_env" \
-    EDAMAME_BINARY_PATH="$logs/edamame_posture.exe" GITHUB_ACTION_PATH="$ROOT" \
+    EDAMAME_BINARY_PATH="$logs/edamame_posture.exe" GITHUB_ACTION_PATH="$ROOT" PATH="$CASE_DIR/windows_find:$PATH" \
     bash "$CASE_DIR/collect_logs.sh" > "$CASE_DIR/collect_logs.out" 2>&1
   check "logs: the step succeeds" eq "$?" 0
   check "logs: no forged line the runner would act on" eq "$(forged_shown "$CASE_DIR/collect_logs.out")" 0
@@ -2712,8 +2721,10 @@ STUB
   chmod +x "$bin/posture_wait"
   printf '%s\n' "2026-12-10 INFO session to ##[error]forged-daemon.example.com" "::add-mask::forged-daemon-line" \
     "2026-12-10 DEBUG header Authorization: Bearer S3CRET-FAKE" > "$home/edamame_posture.2026-12-10"
+  windows_find "$CASE_DIR/windows_find"
   env HOME="$home" RUNNER_TEMP="$temp" RUNNER_OS=Linux GITHUB_ACTION_PATH="$ROOT" EDAMAME_PIN_INPUT=123456 \
     INPUTS_EDAMAME_USER=user INPUTS_EDAMAME_DOMAIN=example.com EDAMAME_POSTURE_CMD="$bin/posture_wait" \
+    PATH="$CASE_DIR/windows_find:$PATH" \
     bash "$CASE_DIR/wait_step.sh" > "$CASE_DIR/wait_step.out" 2>&1
   check "wait: the step fails" eq "$?" 1
   check "wait: no forged line the runner would act on" eq "$(forged_shown "$CASE_DIR/wait_step.out")" 0

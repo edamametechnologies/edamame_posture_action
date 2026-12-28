@@ -29,6 +29,11 @@ for candidate in python3 python; do
   fi
 done
 
+# On Windows `find` can resolve to find.exe, which searches text in files and
+# would leave every log unlisted ("No logs found"): the Unix one by its path.
+FIND=/usr/bin/find
+[ -x "$FIND" ] || FIND=find
+
 SUDO=""
 case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*) ;;
@@ -78,9 +83,9 @@ list_files() {
   local depth=()
   [ -n "$maxdepth" ] && depth=(-maxdepth "$maxdepth")
   if [ "$all" = 1 ]; then
-    $SUDO find "$dir" ${depth[@]+"${depth[@]}"} -type f -print0 2>/dev/null
+    $SUDO "$FIND" "$dir" ${depth[@]+"${depth[@]}"} -type f -print0 2>/dev/null
   else
-    $SUDO find "$dir" ${depth[@]+"${depth[@]}"} -type f \
+    $SUDO "$FIND" "$dir" ${depth[@]+"${depth[@]}"} -type f \
       \( -name 'edamame_*.2*-*-*' -o -name '*_panic_*.txt' \) -print0 2>/dev/null
   fi
 }
