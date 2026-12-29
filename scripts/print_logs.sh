@@ -32,7 +32,7 @@ done
 # On Windows `find` can resolve to find.exe, which searches text in files and
 # would leave every log unlisted ("No logs found"): the Unix one by its path.
 FIND=/usr/bin/find
-[ -x "$FIND" ] || FIND=find
+[ -x "$FIND" ] || FIND="find"
 
 SUDO=""
 case "$(uname -s)" in

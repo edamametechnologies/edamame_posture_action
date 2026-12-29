@@ -70,7 +70,13 @@
 #       GIT_CONFIG_COUNT, and before 2.27 the action's section follows the
 #       include: kept, and that helper is never asked); and a control: the
 #       account's and the system's helpers, read before .git/config, refuse
-#       nothing.
+#       nothing;
+#   W   the wait for https access (scripts/wait_for_access.sh, whose git
+#       ls-remote reads a private repository) in a workspace where another
+#       checkout left a header with another token and an operator's helper, on
+#       an account that rewrites the server to a URL with a user part of
+#       theirs and adds a header of its own: the repository is read with the
+#       job's token and none of these.
 # Every scenario: the step and the later command succeed (or are refused
 # where nothing was kept); the test finds a token in the token file only; the
 # server sees the job's token for the owner's repositories and the account's
@@ -395,6 +401,8 @@ fi
 envs=(env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" XDG_CONFIG_HOME="$work/home/.config"
       "${sysenv[@]}" GIT_SSH_COMMAND=false GIT_TERMINAL_PROMPT=0
       GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@invalid)
+
+authorized() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["authorized"])' "$work/stats.json"; }
 
 customer() {  # format args...: the customer's ~/.gitconfig: own helper, then these lines
   # shellcheck disable=SC2059  # the format is the caller's
@@ -902,15 +910,38 @@ grep -qF "$refused_line" "$work/out-e13o" || fail "e13o: the step did not say it
 helpers_may_get=yes; later e13o_push "e13o main" push refused; helpers_may_get=no
 rm -f "$work/home/.gitconfig"
 
+customer '[url "http://someone:%s@127.0.0.1:%s/"]\n\tinsteadOf = %s/\n[http "%s/"]\n\textraheader = X-Left-By: the account\n' "$OTHER" "$port" "$BASE" "$BASE"
+if ! { git init -q "$work/ws/w" && git -C "$work/ws/w" config credential.helper "$work/op-helper" \
+        && git -C "$work/ws/w" config "http.$BASE/.extraheader" "X-Left-By: another checkout"; }; then
+  echo "FAIL could not create W's workspace"; exit 1
+fi
+printf 'bash %q https 0\n' "$here/scripts/wait_for_access.sh" > "$work/wait.sh"
+# A refusal ends the wait at once, not in 19 minutes.
+mkdir -p "$work/nosleep"
+# shellcheck disable=SC2016  # the stand-in expands its own $PPID
+printf '#!/bin/sh\nkill $PPID\n' > "$work/nosleep/sleep"
+chmod +x "$work/nosleep/sleep"
+before=$(authorized)
+run w w "$work/wait.sh" PATH="$work/nosleep:$PATH" GIT_TRACE_CURL="$work/curl-w" ACTION_TOKEN="$JOB" GITHUB_SERVER_URL="$BASE" WAIT_REPOSITORY=edamametechnologies/edamame_posture
+[ "$rc" = 0 ] || { fail "w: the wait exits $rc, not 0"; sed 's/^/  | /' "$work/out-w"; }
+grep -qF 'access granted after 0 minutes' "$work/out-w" || fail "w: the wait did not say that access is granted"
+grep -q 'ls-remote' "$work/trace-w" || fail "w: git did not read the repository"
+grep -q 'git-upload-pack' "$work/curl-w" || fail "w: git's requests are not in its trace"
+if grep -qi 'x-left-by' "$work/curl-w"; then fail "w: a header of the account's or of another checkout's was sent"; fi
+# curl's request, then the two of git ls-remote (one with a git that speaks the older protocol).
+[ $(($(authorized) - before)) -ge 2 ] || fail "w: $(($(authorized) - before)) requests with the job's token, not curl's and git's"
+rm -rf "$work/ws/w"
+rm -f "$work/home/.gitconfig"
+
 files_clean files
 users=$(python3 -c 'import json, sys; print(",".join(json.load(open(sys.argv[1]))["users"]))' "$work/stats.json")
 [ "$users" = x-access-token ] || fail "the server saw the user names [$users], not x-access-token alone"
 users=$(python3 -c 'import json, sys; print(",".join(json.load(open(sys.argv[1]))["other_users"]))' "$work/stats.json")
 [ "$users" = acct ] || fail "the other host saw the user names [$users], not the account's alone"
 
-if [ "$ran" != 63 ]; then fail "ran $ran steps, not 63"; fi
+if [ "$ran" != 64 ]; then fail "ran $ran steps, not 64"; fi
 if [ "$fails" -gt 0 ]; then
   echo "test_checkout_credentials: $fails failure(s)"
   exit 1
 fi
-echo "test_checkout_credentials: $ran steps (D, E1-E13): OK"
+echo "test_checkout_credentials: $ran steps (D, E1-E13, W): OK"

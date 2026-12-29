@@ -7,12 +7,15 @@ name: Test Auto-Whitelist Logic
 # and stability counting, and every download/listing failure failing the job.
 # `gh` and the posture CLI are stubs, so the legs run anywhere bash and jq
 # run, including Windows (where `sort` can resolve to sort.exe) and a
-# container without unzip. It also runs action.yml's step "Apply this job's
-# whitelist" as it is, and the lifecycle test's orchestrator
+# container without unzip. It also runs action.yml's steps "Apply this job's
+# whitelist" and the waits for API and https access as they are, and the
+# lifecycle test's orchestrator
 # (tests/test_auto_whitelist_feature.sh) against a stub gh: its pool per run
 # and its job summary. The hosted and container legs also run
 # tests/test_adversarial_gate_outcome.sh: how the adversarial runner
-# (tests/run_adversarial_lima.sh) reads the get-sessions gate's exit code.
+# (tests/run_adversarial_lima.sh) reads the get-sessions gate's exit code,
+# and tests/test_agent_kill_switch.sh: the agent kill switch inputs
+# (scripts/agent_kill_switch.sh and the lines of action.yml that call it).
 
 on:
   schedule:
@@ -23,31 +26,37 @@ on:
       - 'dev'
       - 'main'
     paths:
+      - 'scripts/agent_kill_switch.sh'
       - 'scripts/auto_whitelist.sh'
       - 'scripts/whitelist_replaced.sh'
       - 'scripts/log_filter.sh'
       - 'scripts/print_logs.sh'
       - 'scripts/sanitize_logs.py'
+      - 'scripts/wait_for_access.sh'
       - 'tests/test_auto_whitelist_logic.sh'
       - 'tests/test_auto_whitelist_feature.sh'
       - 'tests/adversarial_gate_outcome.sh'
       - 'tests/run_adversarial_lima.sh'
       - 'tests/test_adversarial_gate_outcome.sh'
+      - 'tests/test_agent_kill_switch.sh'
       - '.github/workflows/test_auto_whitelist_logic.yml'
       - '.github/workflows/test_auto_whitelist_feature.yml'
       - 'action.yml'
   pull_request:
     paths:
+      - 'scripts/agent_kill_switch.sh'
       - 'scripts/auto_whitelist.sh'
       - 'scripts/whitelist_replaced.sh'
       - 'scripts/log_filter.sh'
       - 'scripts/print_logs.sh'
       - 'scripts/sanitize_logs.py'
+      - 'scripts/wait_for_access.sh'
       - 'tests/test_auto_whitelist_logic.sh'
       - 'tests/test_auto_whitelist_feature.sh'
       - 'tests/adversarial_gate_outcome.sh'
       - 'tests/run_adversarial_lima.sh'
       - 'tests/test_adversarial_gate_outcome.sh'
+      - 'tests/test_agent_kill_switch.sh'
       - '.github/workflows/test_auto_whitelist_logic.yml'
       - '.github/workflows/test_auto_whitelist_feature.yml'
       - 'action.yml'
@@ -80,6 +89,9 @@ jobs:
       - name: Run the adversarial gate outcome tests
         shell: bash
         run: bash tests/test_adversarial_gate_outcome.sh
+      - name: Run the agent kill switch tests
+        shell: bash
+        run: bash tests/test_agent_kill_switch.sh
 
   container:
     name: Logic (${{ matrix.image }})
@@ -126,6 +138,9 @@ jobs:
       - name: Run the adversarial gate outcome tests
         shell: bash
         run: bash src/tests/test_adversarial_gate_outcome.sh
+      - name: Run the agent kill switch tests
+        shell: bash
+        run: bash src/tests/test_agent_kill_switch.sh
 
   # A self-hosted Windows runner: the script runs under the runner's own Git
   # Bash and PATH. Not on push or pull requests: a self-hosted runner only

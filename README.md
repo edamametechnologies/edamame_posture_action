@@ -74,6 +74,7 @@ jobs:
 - `auto_whitelist`: Learn the runner pool's egress whitelist across runs, then enforce it (a new endpoint fails the job).
 - `dump_sessions_log` + `exit_on_*`: Fail the workflow on violations at teardown.
 - `vulnerability_detection` + `dump_vulnerability_findings`: Start the runtime CVE-style detector and fail later if active findings exist.
+- `agent_kill_switch_policy` / `agent_kill_switch_attacks`: Stop an AI agent's own processes when it breaks the organization's AI policy or a confirmed attack is attributed to it (`off`, `warn` or `enforce`; edamame_posture 2.4.1 or later). See [Agent Kill Switch](#5-agent-kill-switch).
 
 ## Adversarial Coverage (CVE-Style)
 
@@ -299,9 +300,9 @@ The action sets `EDAMAME_POSTURE_CMD` based on the installation method and envir
 - `checkout`: Checkout the repo through the git CLI (default: false)  
 - `checkout_submodules`: Checkout git submodules (default: false). Submodules of the repository's owner on this server (`https://github.com/<owner>/...`) are fetched with `token`, through the action's credential helper; the runner account's and the system's own helpers are neither asked nor told for them. Every other submodule (another owner's on this server, or one on another host) is fetched with the runner account's own git configuration, its rewrites and its credential helpers, as in v1.2.8: a private submodule of another owner needs credentials of the account's own (a helper, or a deploy key behind an ssh rewrite). GitHub-hosted runners have none: there, set `checkout_submodules: false` and check such a submodule out in a step of your own, with a token that can read it (a fine-grained PAT and a GitHub App installation token each read the repositories of one owner). One exception for the owner's submodules: when the account's configuration rewrites the owner's URL (`https://github.com/<owner>/`) to an http(s) URL with a user part, that rewrite is not applied to them; they are fetched with `token` instead. `github.token` cannot read another private repository: pass a `token` that can read the owner's private submodules (a fine-grained PAT or a GitHub App token of that owner, with contents read) and drop the rewrite. Rewrites to ssh (a deploy key) and to a URL without a user part apply as before. Still applied: a rewrite of the owner's URL itself or of one submodule's URL (git takes the account's at equal length), and one for a submodule of another owner or server; prefer a credential helper of the account's for those repositories. With a git before 2.27, which cannot scope a helper to a path, the action's helper answers for every repository on this server, of any owner, and the account's own helpers for this server are not asked: `token` must then read every private submodule on the server; where the submodules belong to several owners, update git or check them out in a step of your own. Nothing is kept in a submodule: a later git command of the job inside one (a push included, which follows the account's own `pushInsteadOf`) uses the account's own rewrites and helpers.  
 - `persist_credentials`: With `checkout`, keep a credential helper in `.git/config` for later git commands of the job (`true`), or keep nothing (`false`) (default: true). The helper answers for the owner's repositories on this server (`credential.https://github.com/<owner>/.helper`; for the whole server with a git before 2.27), after an empty entry for the same key that keeps the account's own helpers out of them, with `credential.https://github.com/<owner>/.useHttpPath` true: git-lfs asks git for a credential with the repository's path only then (a `git lfs pull`, a pre-push upload, the smudge of the checkout and of the owner's submodules; the step's own git commands get the same entries). The helper reads the token from an owner-only file, `$RUNNER_TEMP/edamame-checkout-token`. A step that runs git in a Docker container of its own (`docker run -v "$GITHUB_WORKSPACE:/src" ...`, or a Docker container action) has the workspace's `.git/config` but not that file, so its git commands get no token from the helper: with `docker run`, mount the file at the same path too (`-v "$RUNNER_TEMP/edamame-checkout-token:$RUNNER_TEMP/edamame-checkout-token:ro"`; the container's user must be able to read it, as root can), or pass that step a token of its own, as a Docker container action needs. The repository's URL is rewritten to itself (`insteadOf` and `pushInsteadOf`) so that a rewrite of the server's URL in the runner account's own configuration is applied neither to its fetches nor to its pushes (an operator's own rewrite onto the repository's URL, in `.git/config`, is kept). Once the job is over the runner deletes the file and the kept helper answers nothing (the empty entry before it still keeps the account's own helpers out of the owner's repositories); on a runner that keeps its workspace, the next `checkout` of this action removes them. An operator's own helpers in `.git/config` are kept: for the owner's repositories they are inert while the action's entries follow them (the action's go in a section at the end of the file), and answer again once a run with `false` removed them; for other owners' repositories they answer as before. So are the operator's own empty entries and `useHttpPath`, but under the key that holds the action's helper, where git cannot tell the operator's from the action's. A comment the operator writes inside the action's section is removed with it (the section is written again at the end of the file). One exception: an operator's own entry under the action's very key (a `username`, say) keeps that section where it is, and the action's entries go at its end. Whenever git reads a credential helper entry after the action's in its configuration (a later section of the repository's file, a worktree's own file, or the job's `GIT_CONFIG_*` entries), it would ask that helper after the action's and hand it the token: nothing is kept then, as with `false`, and the step says so in a warning. An include there (`include.path`, or `includeIf` whatever its condition: a later branch switch can make it true) counts as a helper. Every worktree's own file is read: the main worktree's `.git/config.worktree` and each linked worktree's `.git/worktrees/<name>/config.worktree` (a linked worktree, `git worktree add`, reads the repository's `.git/config` and the action's entries with it), even while `extensions.worktreeConfig` is off, since a later `git sparse-checkout` turns it on. A helper for any URL counts too, another host's included, though git would not tell it this token; so does an earlier helper whose value holds the action's marker (`edamame-checkout-token`), or an account file that includes the workspace's own `.git/config`: refusals on the safe side. The check reads git's configuration as it stands when the step ends: a helper, an include, a `-c` or a `GIT_CONFIG_*` entry that a later step writes is not seen. A workflow that runs untrusted code after the checkout should use `persist_credentials: false`: that code can read the token file, or add a helper of its own.  
-- `wait_for_https`: Wait for https access to the repo to be granted (default: false)  
+- `wait_for_https`: Wait until this runner can clone the repository: its address over https answers, then `git ls-remote` with `token` (default: false)  
 - `wait`: Wait for a while (180 seconds) (default: false)  
-- `wait_for_api`: Wait for API access via the GitHub CLI (default: false)  
+- `wait_for_api`: Wait until the GitHub API answers this runner, through the GitHub CLI (default: false)  
 - `wait_repository`: Repository (`owner/name`) that `wait_for_api` and `wait_for_https` probe (default: the workflow's own repository). Set it to a private or internal repository when the workflow's repository is public: see [Connected Mode and IP Allow Lists](#connected-mode-and-ip-allow-lists) (default: "")  
 - `token`: GitHub token used to checkout the repo and by the `wait_for_api` / `wait_for_https` probes; it must be able to read `wait_repository` (default: ${{ github.token }}, which can read only the workflow's own repository)  
 - `display_logs`: Dump the EDAMAME daemon's rolling log files (`/var/log/edamame/edamame_*_<pid>.YYYY-MM-DD` on Unix, beside the binary on Windows) to the job log AND keep a copy of them in `$RUNNER_TEMP/edamame-daemon-logs/`, both through the action's log sanitizer (Python 3.8 or later). The path is exported as `EDAMAME_DAEMON_LOGS_PATH` for downstream `actions/upload-artifact` steps. See [Daemon log collection](#daemon-log-collection) for an upload example. (default: false)  
@@ -335,6 +336,8 @@ The action sets `EDAMAME_POSTURE_CMD` based on the installation method and envir
 - `agentic_mode`: AI assistant mode for automated security todo processing: `auto` (execute actions), `analyze` (recommendations only), `disabled` (leave the daemon's persisted agentic state as it is; default), or `off` (turn agentic protection off: the Assistant, attack pattern detection and divergence detection; requires edamame_posture >= 2.0.2). Strict vulnerability gating needs `analyze` or `auto` unless `adjudication_mode` is `advisory` or `deterministic`
 - `agentic_provider`: LLM provider for AI assistant: `edamame` (recommended), `claude`, `openai` (all use `EDAMAME_LLM_API_KEY` env), `ollama` (uses `EDAMAME_LLM_BASE_URL` env), or `none` (default: "none")
 - `agentic_interval`: Interval in seconds for automated AI assistant todo processing (default: 3600)
+- `agent_kill_switch_policy`: Agent kill switch, policy trigger: `off`, `warn` or `enforce`, in lower case. With `enforce`, the daemon stops an AI agent's own processes when the organization's AI policy fails on the device and a cause names that agent; with `warn` it only reports what it would stop. Empty (default): the option is not passed and the daemon keeps the setting it has stored, which is off unless it was set before. Any other value fails the action's first step. Applied when the action installs and starts the daemon. Requires edamame_posture 2.4.1 or later: with an older one the setup fails and says so. See [Agent Kill Switch](#5-agent-kill-switch) (default: "")
+- `agent_kill_switch_attacks`: Agent kill switch, attacks trigger: `off`, `warn` or `enforce`, in lower case. With `enforce`, the daemon stops an AI agent's own processes when a confirmed Critical attack pattern finding is attributed to that agent; with `warn` it only reports what it would stop. Empty (default), other values and the required edamame_posture version: as for `agent_kill_switch_policy` (default: "")
 - `stop`: Stop the background process  (default: false)
 
 ### Connected Mode and IP Allow Lists
@@ -342,6 +345,8 @@ The action sets `EDAMAME_POSTURE_CMD` based on the installation method and envir
 Some GitHub organizations enforce IP allow lists that block unauthenticated artifact and API access. In those environments, provide connected-mode credentials (`edamame_user`, `edamame_domain`, `edamame_pin`, `edamame_id`) so EDAMAME can authenticate the runner before it downloads or uploads artifacts (for example, while using auto-whitelist or other artifact-dependent features). Disconnected runners without IP restrictions can continue using the action—including auto-whitelist—without those credentials.
 
 A GitHub-hosted runner starts outside the allow list. Once the daemon connects, EDAMAME Hub adds the runner's IP, which can take more than ten minutes. `wait_for_api` (or `wait_for_https`) holds the job until access is granted: 20 attempts, one minute apart (about 19 minutes).
+
+In the first minutes the runner's entry can leave the allow list and come back a few seconds later, and a clone in between is refused. So the wait does not end at the first answer: the access must hold for 30 seconds without a refusal, within the same 19 minutes (a repository anyone can read ends the wait at once). Use `wait_for_https` when a later step clones a private repository: it reads that repository with `git ls-remote`, as the clone will. A wait that fails names the repository and says whether the allow list or the token refused it.
 
 **Which repository the wait probes matters.** By default it probes the workflow's own repository. In a **public** repository that probe succeeds immediately, because public reads are not restricted, while everything the allow list guards is still refused: `git push`, pull requests and releases created with a token, and any private or internal repository. A job in a public repository that does any of those after the action must set `wait_repository` to a private or internal repository and pass a `token` that can read it:
 
@@ -360,6 +365,9 @@ A GitHub-hosted runner starts outside the allow list. Once the daemon connects, 
 A job that only reads public repositories needs neither. In a private repository the default probe already proves access.
 
 ## Steps
+
+1. **Check the agent kill switch inputs** (when `agent_kill_switch_policy` or `agent_kill_switch_attacks` is set)  
+   - A value other than `off`, `warn` or `enforce` fails the action here, before anything is installed or started
 
 1. **Kill processes left by earlier jobs** (Windows self-hosted runners, first setup of the job)  
    - A cancelled job whose cleanup never ran can leave its posture daemon and its build or test processes running into later jobs
@@ -445,6 +453,7 @@ A job that only reads public repositories needs neither. In a private repository
    
    **Additional behavior**:
    - Creates cancellation script at `$HOME/cancel_pipeline.sh` if `cancel_on_violation` is enabled
+   - Passes `--agent-kill-switch-policy` and `--agent-kill-switch-attacks` for the agent kill switch inputs that are set, in both modes (see [Agent Kill Switch](#5-agent-kill-switch))
    - Uses `sudo -E` (or `doas` on Alpine) to preserve CI environment variables for proper CI/CD detection
    - Waits for connection to EDAMAME backend (connected mode only)
    - Records the attack pattern findings the daemon already reports (first setup of the job, `EDAMAME_POSTURE_GATE_BASELINE`), so the gate can tell them from this job's
@@ -464,13 +473,14 @@ A job that only reads public repositories needs neither. In a private repository
    - An empty whitelist is loaded as it is: it allows nothing
 
 1. **Wait for API access**  
-   - If `wait_for_api` is true, periodically tests API access using `gh api` until granted or timeout (20 attempts, one minute apart)
+   - If `wait_for_api` is true, periodically tests API access using `gh api` until granted or timeout (20 attempts, one minute apart), then until the access has held for 30 seconds (checked by the https wait instead when `wait_for_https` is also set)
    - Probes `wait_repository` when set, else the workflow's own repository (in a public repository, set `wait_repository`: see [Connected Mode and IP Allow Lists](#connected-mode-and-ip-allow-lists))
    - Runs AFTER daemon has started and connected (daemon can whitelist runner IP via EDAMAME backend)
    - Required for organizations with IP allow lists enabled
 
 1. **Wait for https access**  
-   - If `wait_for_https` is true, repeatedly checks repo HTTPS access until granted or timeout
+   - If `wait_for_https` is true, reads the repository as a clone does (its address over https, then `git ls-remote` with `token`) until granted or timeout, then until the access has held for 30 seconds
+   - Probes `wait_repository` when set, else the workflow's own repository
    - Runs AFTER daemon has started and connected
 
 1. **Checkout the repo through the git CLI**  
@@ -531,6 +541,7 @@ This GitHub Action provides multiple automation capabilities that can be combine
 | **AI Assistant (Agentic)** | `agentic_mode` | Continuous | Security todos | Automated "Do It For Me" security management |
 | **Network Violation Detection** | `exit_on_*` | One-shot | Network traffic | Detect supply chain attacks, unauthorized connections |
 | **Pipeline Cancellation** | `cancel_on_violation` | Real-time | CI/CD pipeline | Stop builds immediately on security violations |
+| **Agent Kill Switch** | `agent_kill_switch_policy`, `agent_kill_switch_attacks` | Real-time | An AI agent's own processes | Stop an AI agent that breaks the AI policy or that a confirmed attack is attributed to; the job continues |
 
 ### 1. Auto-Remediation (One-Shot)
 
@@ -680,6 +691,73 @@ This GitHub Action provides multiple automation capabilities that can be combine
 - Reducing wasted compute time on compromised builds
 
 **Note**: Provides defense-in-depth beyond just exit code checking at workflow end.
+
+### 5. Agent Kill Switch
+
+**Purpose**: Stop an AI agent that runs on the runner when it breaks your organization's AI policy, or when a confirmed attack is attributed to it. The daemon stops the agent's own processes; the job goes on.
+
+**Requires** edamame_posture 2.4.1 or later.
+
+**How to enable**:
+```yaml
+- uses: edamametechnologies/edamame_posture_action@v1
+  with:
+    edamame_user: ${{ vars.EDAMAME_POSTURE_USER }}
+    edamame_domain: ${{ vars.EDAMAME_POSTURE_DOMAIN }}
+    edamame_pin: ${{ secrets.EDAMAME_POSTURE_PIN }}
+    edamame_id: ${{ github.run_id }}
+    attack_pattern_detection: true      # The kill switch is in force while the detector (or the AI Assistant) runs
+    agent_kill_switch_policy: enforce   # Stop an agent the AI policy failure names
+    agent_kill_switch_attacks: warn     # Only report an agent a confirmed attack is attributed to
+```
+
+**The two triggers**:
+- `agent_kill_switch_policy` (policy trigger): the organization's AI policy fails on the device, and a cause of the failure names the agent.
+- `agent_kill_switch_attacks` (attacks trigger): a confirmed Critical attack pattern finding is attributed to the agent. The findings are the attack pattern detector's: this trigger has nothing to act on unless the detector runs (for instance with `vulnerability_detection: true`, see [Runtime Vulnerability Gate](#runtime-vulnerability-gate)).
+
+**The three modes**, for each trigger, in lower case:
+
+| Mode | What the daemon does |
+|------|----------------------|
+| `off` | Nothing: the trigger is off |
+| `warn` | Reports the agent and what it would stop; stops nothing |
+| `enforce` | Stops the agent's own processes |
+
+**Off by default**: both triggers are off until you set them. An input left empty passes no option to the daemon, which keeps the setting it has stored: off on a fresh install (a GitHub-hosted runner), and whatever was set last on a runner that keeps its daemon between jobs. On such a runner, set `off` to turn a trigger off. Start with `warn` to see what `enforce` would stop.
+
+**In force only while agentic protection is on**: the kill switch acts while the attack pattern detector runs (`attack_pattern_detection: true`) or the AI Assistant does (`agentic_mode: auto` or `analyze`). With neither, the modes are stored and nothing is stopped: the status then reads `inactive`, `protection is off`. The policy trigger also needs the connected mode, because the AI policy verdict comes from EDAMAME Hub: with `disconnected_mode: true` its status reads `cannot_tell` and no agent is blocked.
+
+Set the inputs on the call that installs and starts EDAMAME Posture (the setup call of the job); the later calls of the job (policy checks, dumps, stop) do not change the setting. A value other than `off`, `warn` or `enforce` fails the action's first step, before anything is installed or started. With an edamame_posture older than 2.4.1 the setup fails with an error that says so, rather than start without the kill switch you asked for.
+
+**How it differs from `cancel_on_violation`**:
+
+| | `cancel_on_violation` | Agent kill switch |
+|---|---|---|
+| Acts on | The pipeline: the workflow run is cancelled | The agent: its own processes are stopped |
+| The job | Stops | Continues |
+| Triggered by | The daemon's live checks (whitelist, blacklist, attack pattern findings, a capture that stopped) | An AI policy failure that names the agent; a confirmed Critical attack pattern finding attributed to the agent |
+
+The two can be combined: the kill switch stops the agent, and the live checks cancel the run on a violation.
+
+**Limits**:
+- The kill switch stops an agent a few seconds after it starts. It does not prevent the start: what the agent did in those seconds is done.
+- On Linux and Windows an agent is identified by its name.
+- On macOS and Linux the agent's processes are asked to end, and those that still run 5 seconds later are killed. On Windows they are terminated at once, without a request to quit. Either way, what the agent had not saved is lost.
+- A daemon that does not run as root cannot stop an agent that runs under another account. That agent is then reported as not stopped; it is not hidden.
+- The attacks trigger acts on findings that a model confirmed: with `adjudication_mode: deterministic`, or with no LLM configured, it cannot fire and the status reads `cannot_tell`.
+- `warn` stops nothing: it reports.
+
+**Reading the status**: in a later step of the job,
+```yaml
+- name: Agent kill switch status
+  shell: bash
+  run: $EDAMAME_POSTURE_CMD agent-kill-switch-status
+```
+prints the kill switch's status as JSON and exits 0 (`edamame_posture agent-kill-switch-status` on a machine of your own). The action exports `EDAMAME_POSTURE_CMD`, see [Command Path Resolution](#command-path-resolution).
+
+**Inputs**:
+- `agent_kill_switch_policy`: `off`, `warn` or `enforce` (default: empty, the stored setting is kept)
+- `agent_kill_switch_attacks`: `off`, `warn` or `enforce` (default: empty, the stored setting is kept)
 
 ### Combining Automation Options
 
@@ -1980,6 +2058,8 @@ This section shows how GitHub Action inputs map to CLI flags.
 | `agentic_mode` | `--agentic-mode` | string | "disabled" | AI assistant mode |
 | `agentic_provider` | `--agentic-provider` | string | "none" | LLM provider: edamame, claude, openai, ollama |
 | `agentic_interval` | `--agentic-interval` | number | 3600 | Processing interval (seconds) |
+| `agent_kill_switch_policy` | `--agent-kill-switch-policy` | string | "" | Agent kill switch, policy trigger: `off`, `warn` or `enforce`; empty passes nothing (the stored setting is kept); edamame_posture 2.4.1 or later |
+| `agent_kill_switch_attacks` | `--agent-kill-switch-attacks` | string | "" | Agent kill switch, attacks trigger: `off`, `warn` or `enforce`; empty passes nothing (the stored setting is kept); edamame_posture 2.4.1 or later |
 | `adjudication_mode` | `vulnerability-adjudication-mode` | string | "llm" | Detector publication without the LLM: `llm` (withhold), `advisory` (deterministic fallback), `deterministic` (never consult the LLM; strict gating needs no LLM key) |
 
 ### background-start-disconnected Command
@@ -1997,6 +2077,8 @@ This section shows how GitHub Action inputs map to CLI flags.
 | `include_local_traffic` | `--include-local-traffic` | flag | false | Include local traffic |
 | `agentic_mode` | `--agentic-mode` | string | "disabled" | AI assistant mode |
 | `agentic_provider` | `--agentic-provider` | string | "none" | LLM provider: edamame, claude, openai, ollama |
+| `agent_kill_switch_policy` | `--agent-kill-switch-policy` | string | "" | Agent kill switch, policy trigger: `off`, `warn` or `enforce`; empty passes nothing (the stored setting is kept); edamame_posture 2.4.1 or later |
+| `agent_kill_switch_attacks` | `--agent-kill-switch-attacks` | string | "" | Agent kill switch, attacks trigger: `off`, `warn` or `enforce`; empty passes nothing (the stored setting is kept); edamame_posture 2.4.1 or later |
 
 **Note:** `agentic_interval` is supported in disconnected mode and is passed through as `--agentic-interval`.
 

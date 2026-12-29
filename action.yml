@@ -82,7 +82,7 @@ inputs:
     required: false
     default: "true"
   wait_for_https:
-    description: "Wait for https access to the repo be granted"
+    description: "Wait until this runner can clone the repository: its address over https answers, then git ls-remote with the token"
     required: false
     default: "false"
   wait:
@@ -90,7 +90,7 @@ inputs:
     required: false
     default: "false"
   wait_for_api:
-    description: "Wait for API access to be granted"
+    description: "Wait until the GitHub API answers this runner"
     required: false
     default: "false"
   wait_repository:
@@ -314,6 +314,14 @@ inputs:
     description: "How the attack pattern detector publishes when the LLM adjudicator is absent: llm (default: a tick the LLM did not answer is withheld), advisory (publish the deterministic result when the LLM fails or is not configured), deterministic (never consult the LLM; strict gating then needs no LLM provider or key). Requires edamame_posture >= the release carrying vulnerability-adjudication-mode; the default value issues no command."
     required: false
     default: "llm"
+  agent_kill_switch_policy:
+    description: "Agent kill switch, policy trigger: off, warn or enforce (lower case). With enforce, the daemon stops an AI agent's own processes when the organization's AI policy fails on the device and a cause names that agent; with warn it only reports what it would stop. Empty (default): the option is not passed and the daemon keeps the setting it has stored (off unless it was set before). Applied when the action installs and starts the daemon. Requires edamame_posture >= 2.4.1: with an older one the setup fails. See the README, Agent Kill Switch."
+    required: false
+    default: ""
+  agent_kill_switch_attacks:
+    description: "Agent kill switch, attacks trigger: off, warn or enforce (lower case). With enforce, the daemon stops an AI agent's own processes when a confirmed Critical attack pattern finding is attributed to that agent; with warn it only reports what it would stop. Empty (default): the option is not passed and the daemon keeps the setting it has stored (off unless it was set before). Applied when the action installs and starts the daemon. Requires edamame_posture >= 2.4.1: with an older one the setup fails. See the README, Agent Kill Switch."
+    required: false
+    default: ""
   stop:
     description: "Stop the EDAMAME Posture process"
     required: false
@@ -351,6 +359,17 @@ runs:
   using: "composite"
 
   steps:
+    # The agent kill switch inputs take off, warn or enforce. Any other value
+    # stops the action here, before it installs or starts anything.
+    - name: Check the agent kill switch inputs
+      if: ${{ inputs.agent_kill_switch_policy != '' || inputs.agent_kill_switch_attacks != '' }}
+      shell: bash
+      run: |
+        bash "$GITHUB_ACTION_PATH/scripts/agent_kill_switch.sh" check "${IN_AGENT_KILL_SWITCH_POLICY}" "${IN_AGENT_KILL_SWITCH_ATTACKS}"
+      env:
+        IN_AGENT_KILL_SWITCH_POLICY: ${{ inputs.agent_kill_switch_policy }}
+        IN_AGENT_KILL_SWITCH_ATTACKS: ${{ inputs.agent_kill_switch_attacks }}
+
     # A wedged cancel on a self-hosted Windows runner can skip the runner's
     # post-job cleanup, and then the job's posture daemon and the processes it
     # started live on into later jobs. Before this job's first setup, kill what
@@ -1006,6 +1025,8 @@ runs:
         IN_AGENTIC_MODE: ${{ inputs.agentic_mode }}
         IN_AGENTIC_PROVIDER: ${{ inputs.agentic_provider }}
         IN_AGENTIC_INTERVAL: ${{ inputs.agentic_interval }}
+        IN_AGENT_KILL_SWITCH_POLICY: ${{ inputs.agent_kill_switch_policy }}
+        IN_AGENT_KILL_SWITCH_ATTACKS: ${{ inputs.agent_kill_switch_attacks }}
         IN_DEBUG: ${{ inputs.debug }}
         IN_POSTURE_VERSION: ${{ inputs.edamame_posture_version }}
       run: |
@@ -1241,6 +1262,17 @@ runs:
         fi
         if [[ "${IN_AGENTIC_INTERVAL}" != "3600" && -n "${IN_AGENTIC_INTERVAL}" ]]; then
           INSTALL_ARGS+=(--agentic-interval "${IN_AGENTIC_INTERVAL}")
+        fi
+
+        # The agent kill switch (edamame_posture 2.4.1 and later): the option
+        # of each input that is set, which the installer hands to the daemon
+        # it starts or writes to the service configuration. An input left
+        # empty passes nothing: the daemon keeps the setting it has stored.
+        if [[ -n "${IN_AGENT_KILL_SWITCH_POLICY}${IN_AGENT_KILL_SWITCH_ATTACKS}" ]]; then
+          KILL_SWITCH_ARGS=$(bash "$GITHUB_ACTION_PATH/scripts/agent_kill_switch.sh" args "${IN_AGENT_KILL_SWITCH_POLICY}" "${IN_AGENT_KILL_SWITCH_ATTACKS}")
+          while IFS= read -r word; do
+            [[ -z "$word" ]] || INSTALL_ARGS+=("$word")
+          done <<< "$KILL_SWITCH_ARGS"
         fi
         
         # The debug build flag is decided once the installer is downloaded
@@ -1542,6 +1574,16 @@ runs:
             INSTALL_ARGS+=(--debug-build)
           else
             echo "::warning::debug: true -- this installer predates the macOS debug PKG; installing the release PKG (debug logging stays on)"
+          fi
+        fi
+        # The agent kill switch options exist from edamame_posture 2.4.1 on.
+        # An installer that does not have them is refused, with nothing
+        # installed or started: the job asked for a kill switch that this
+        # installer would not set.
+        if [[ -n "${IN_AGENT_KILL_SWITCH_POLICY}${IN_AGENT_KILL_SWITCH_ATTACKS}" ]]; then
+          if ! bash "$GITHUB_ACTION_PATH/scripts/agent_kill_switch.sh" supported "${IN_AGENT_KILL_SWITCH_POLICY}" "${IN_AGENT_KILL_SWITCH_ATTACKS}" "this edamame_posture installer" < "$TMP_INSTALL_SCRIPT"; then
+            rm -f "$TMP_INSTALL_SCRIPT"
+            exit 1
           fi
         fi
         # The pinned version: an installer without --version (before
@@ -2075,6 +2117,15 @@ runs:
         cd
         if [[ "${INPUTS_DISCONNECTED_MODE}" == "true" ]]; then
           echo "Starting EDAMAME Posture in disconnected mode..."
+
+          # The agent kill switch options exist from edamame_posture 2.4.1 on.
+          # Read from the start command's help before the daemon in place is
+          # stopped: a binary that does not have them is refused, and its
+          # daemon is left as it is.
+          if [[ -n "${INPUTS_AGENT_KILL_SWITCH_POLICY}${INPUTS_AGENT_KILL_SWITCH_ATTACKS}" ]]; then
+            START_HELP=$($EDAMAME_POSTURE_CMD background-start-disconnected --help 2>/dev/null || true)
+            bash "$GITHUB_ACTION_PATH/scripts/agent_kill_switch.sh" supported "${INPUTS_AGENT_KILL_SWITCH_POLICY}" "${INPUTS_AGENT_KILL_SWITCH_ATTACKS}" "this edamame_posture" <<< "$START_HELP"
+          fi
           
           # Stop any existing posture process before starting in disconnected mode
           # This handles cases where disconnected mode is called multiple times or after connected mode
@@ -2138,6 +2189,16 @@ runs:
             START_ARGS+=(--agentic-interval "${INPUTS_AGENTIC_INTERVAL}")
           fi
 
+          # The agent kill switch: the option of each input that is set. An
+          # input left empty passes nothing: the daemon keeps the setting it
+          # has stored.
+          if [[ -n "${INPUTS_AGENT_KILL_SWITCH_POLICY}${INPUTS_AGENT_KILL_SWITCH_ATTACKS}" ]]; then
+            KILL_SWITCH_ARGS=$(bash "$GITHUB_ACTION_PATH/scripts/agent_kill_switch.sh" args "${INPUTS_AGENT_KILL_SWITCH_POLICY}" "${INPUTS_AGENT_KILL_SWITCH_ATTACKS}")
+            while IFS= read -r word; do
+              [[ -z "$word" ]] || START_ARGS+=("$word")
+            done <<< "$KILL_SWITCH_ARGS"
+          fi
+
           # Verify cancellation script exists (was created earlier in the install step)
           if [[ "${INPUTS_CANCEL_ON_VIOLATION}" == "true" ]]; then
             CANCEL_SCRIPT_PATH="${INPUTS_CANCEL_PIPELINE_SCRIPT}"
@@ -2199,6 +2260,8 @@ runs:
         INPUTS_AGENTIC_MODE: ${{ inputs.agentic_mode }}
         INPUTS_AGENTIC_PROVIDER: ${{ inputs.agentic_provider }}
         INPUTS_AGENTIC_INTERVAL: ${{ inputs.agentic_interval }}
+        INPUTS_AGENT_KILL_SWITCH_POLICY: ${{ inputs.agent_kill_switch_policy }}
+        INPUTS_AGENT_KILL_SWITCH_ATTACKS: ${{ inputs.agent_kill_switch_attacks }}
         INPUTS_CANCEL_PIPELINE_SCRIPT: ${{ inputs.cancel_pipeline_script }}
         INPUTS_FILE_MONITORING: ${{ inputs.file_monitoring }}
         INPUTS_FILE_MONITORING_PATHS: ${{ inputs.file_monitoring_paths }}
@@ -2285,147 +2348,34 @@ runs:
       if: ${{ inputs.dump_sessions_log != 'true' && (inputs.dump_attack_pattern_findings || inputs.dump_vulnerability_findings) != 'true' && inputs.dump_attack_pattern_trace != 'true' && inputs.stop != 'true' }}
       run: |
         if [[ "${INPUTS_WAIT_FOR_API}" == "true" ]]; then
-          echo "Waiting for GitHub API access to be granted..."
-          echo "Note: This runs AFTER the daemon has started and connected"
-          echo "      so the daemon can whitelist the runner IP via EDAMAME backend"
-          attempts=0
-          timeout=true
-          last_error=""
-          # A public repository is readable whatever the IP allow list says,
-          # so the probe targets wait_repository when set (the private or
-          # internal repository the job needs). The Hub can take over ten
-          # minutes to admit a hosted runner, hence 20 attempts (~19 min).
-          if [[ -n "${INPUTS_WAIT_REPOSITORY}" ]]; then
-            probe_endpoint="repos/${INPUTS_WAIT_REPOSITORY}"
-          else
-            probe_endpoint="repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          fi
-          echo "Probing: $probe_endpoint"
-
-          for i in {1..20}; do
-            attempts=$((attempts + 1))
-            echo "Attempt $attempts: Testing API access..."
-            
-            # Probes with the action's token. In a private repository the run
-            # details API is blocked until the runner is listed; in a public one
-            # it answers at once (public reads are not restricted), which is why
-            # wait_repository exists. Capture stdout and stderr for the log.
-            if output=$(gh api "$probe_endpoint" 2>&1); then
-              timeout=false
-              echo "[OK] API access granted!"
-              break
-            else
-              exit_code=$?
-              last_error="$output"
-              echo "[WARNING] API call failed with exit code $exit_code"
-              echo "Error output: $last_error"
-              
-              if [ $attempts -lt 20 ]; then
-                echo "Waiting 60 seconds before retry..."
-                sleep 60
-              fi
-            fi
-          done
-
-          # Calculate elapsed time (first attempt is immediate, subsequent attempts wait 60s each)
-          if [ $attempts -gt 1 ]; then
-            elapsed_time=$(( (attempts - 1) * 60 ))
-          else
-            elapsed_time=0
-          fi
-          elapsed_minutes=$((elapsed_time / 60))
-          elapsed_seconds=$((elapsed_time % 60))
-
-          if [ "$timeout" = true ]; then
-            echo ""
-            echo "[ERROR] Timeout occurred while waiting for API access."
-            echo "Total attempts: $attempts"
-            echo "Total time before timeout: ${elapsed_minutes} minutes and ${elapsed_seconds} seconds."
-            echo "Last error: $last_error"
-            echo ""
+          # The IP allow list is the same for both waits: with wait_for_https,
+          # that one, which runs next, checks that the access holds.
+          settle=30
+          if [[ "${INPUTS_WAIT_FOR_HTTPS}" == "true" ]]; then settle=0; fi
+          if ! bash "$GITHUB_ACTION_PATH/scripts/wait_for_access.sh" api "$settle"; then
             echo "Dumping EDAMAME logs for debugging..."
             # Through the sanitizer, then the log filter.
             bash "$GITHUB_ACTION_PATH/scripts/print_logs.sh" --maxdepth 2 "${HOME:-.}" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
             exit 1
-          else
-            echo "Time taken to grant access: ${elapsed_minutes} minutes and ${elapsed_seconds} seconds."
           fi
         fi
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
         INPUTS_WAIT_FOR_API: ${{ inputs.wait_for_api }}
-        INPUTS_WAIT_REPOSITORY: ${{ inputs.wait_repository }}
+        INPUTS_WAIT_FOR_HTTPS: ${{ inputs.wait_for_https }}
+        # Empty: the script asks for this workflow run.
+        WAIT_REPOSITORY: ${{ inputs.wait_repository }}
 
     - name: Wait for https access to the repo be granted if requested
       if: ${{ inputs.dump_sessions_log != 'true' && (inputs.dump_attack_pattern_findings || inputs.dump_vulnerability_findings) != 'true' && inputs.dump_attack_pattern_trace != 'true' && inputs.stop != 'true' }}
       run: |
         if [[ "${INPUTS_WAIT_FOR_HTTPS}" == "true" ]]; then
-          echo "Waiting for HTTPS access to the repository..."
-          echo "Note: This runs AFTER the daemon has started and connected"
-          echo "      so the daemon can whitelist the runner IP via EDAMAME backend"
-          attempts=0
-          timeout=true
-          # See the API wait: probe the repository the job needs, not a
-          # public one the allow list does not guard. Probe the endpoint a
-          # clone uses: github.com answers 301 to any `<repo>.git` URL, even
-          # one that does not exist, so only a 200 here means the runner can
-          # fetch (404: no such repository or no access; 403: refused).
-          repo_url="https://github.com/${WAIT_REPOSITORY}.git/info/refs?service=git-upload-pack"
-          echo "Probing: $repo_url"
-          last_status=""
-
-          probe_https() {
-            # The token reaches curl through a config on stdin, never argv.
-            if [[ -n "${ACTION_TOKEN:-}" ]]; then
-              printf 'user = "x-access-token:%s"\n' "$ACTION_TOKEN" |
-                curl -o /dev/null -s -w "%{http_code}" --config - "$repo_url"
-            else
-              curl -o /dev/null -s -w "%{http_code}" "$repo_url"
-            fi
-          }
-
-          for i in {1..20}; do
-            attempts=$((attempts + 1))
-            echo "Attempt $attempts: Checking HTTPS access to the repo..."
-            status_code=$(probe_https)
-            last_status="$status_code"
-
-            if [[ "$status_code" == "200" ]]; then
-              timeout=false
-              echo "[OK] HTTPS access granted (status: $status_code)!"
-              break
-            else
-              echo "[WARNING] HTTPS access not yet granted. Status Code: $status_code"
-              if [ $attempts -lt 20 ]; then
-                echo "Waiting 60 seconds before retry..."
-                sleep 60
-              fi
-            fi
-          done
-
-          # Calculate elapsed time (first attempt is immediate, subsequent attempts wait 60s each)
-          if [ $attempts -gt 1 ]; then
-            elapsed_time=$(( (attempts - 1) * 60 ))
-          else
-            elapsed_time=0
-          fi
-          elapsed_minutes=$((elapsed_time / 60))
-          elapsed_seconds=$((elapsed_time % 60))
-
-          if [ "$timeout" = true ]; then
-            echo ""
-            echo "[ERROR] Timeout occurred while waiting for HTTPS access to the repo."
-            echo "Total attempts: $attempts"
-            echo "Total time before timeout: ${elapsed_minutes} minutes and ${elapsed_seconds} seconds."
-            echo "Last status code: $last_status"
-            echo ""
+          if ! bash "$GITHUB_ACTION_PATH/scripts/wait_for_access.sh" https 30; then
             echo "Dumping EDAMAME logs for debugging..."
             # Through the sanitizer, then the log filter.
             bash "$GITHUB_ACTION_PATH/scripts/print_logs.sh" --maxdepth 2 "${HOME:-.}" 2>&1 | bash "$GITHUB_ACTION_PATH/scripts/log_filter.sh"
             exit 1
-          else
-            echo "Time taken to grant access: ${elapsed_minutes} minutes and ${elapsed_seconds} seconds."
           fi
         fi
       shell: bash

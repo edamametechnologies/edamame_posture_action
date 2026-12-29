@@ -8,6 +8,10 @@
 
 Production workflows should set `auto_whitelist_artifact_name` from the job's `runs-on` label (for example `edamame-auto-whitelist-${{ matrix.runs-on }}`), not the default single-repo bucket or `runner.os` alone. Details: [README — Automated Whitelist Lifecycle](../README.md#artifact-naming-runner-pools).
 
+## Agent kill switch inputs
+
+- `test_agent_kill_switch.sh`: deterministic tests of `agent_kill_switch_policy` and `agent_kill_switch_attacks`: `scripts/agent_kill_switch.sh` (each input alone, both, neither, a wrong value), and the lines of `action.yml` that call it, run as they are with a stub installer and a stub posture CLI: the first step, the options added to the installer's arguments and to the disconnected start's, and the refusal of an installer or a binary that does not have the options. No daemon, no install, no network; it runs with `test_auto_whitelist_logic.yml`.
+
 ## Adversarial scenarios (CVE-style)
 
 Source of truth:

@@ -390,8 +390,9 @@ finish_case() {
     echo "FAIL  $name"
     local why
     for why in "${CASE_WHY[@]}"; do echo "      - $why"; done
-    for f in setup teardown finalize; do
-      [[ -f "$CASE_DIR/$f.out" ]] && { echo "      --- $f output"; sed 's/^/      | /' "$CASE_DIR/$f.out"; }
+    # Through the filter: some of these hold lines the runner would act on.
+    for f in setup teardown finalize findings_step wait_step access; do
+      [[ -f "$CASE_DIR/$f.out" ]] && { echo "      --- $f output"; bash "$ROOT/scripts/log_filter.sh" < "$CASE_DIR/$f.out" | sed 's/^/      | /'; }
     done
   fi
 }
@@ -2743,6 +2744,271 @@ STUB
   finish_case findings_and_wait_steps_filter_only_the_log
 }
 
+# A case that fails shows what its steps printed, with nothing in it the
+# runner would act on: a leg that only a runner has is read from its log.
+scenario_a_failed_case_shows_what_its_steps_printed() {
+  begin a_failed_case_shows_what_its_steps_printed
+  local shown f
+  for f in findings_step wait_step access; do
+    printf '%s\n' "$f: find: Parameter format not correct" "$f ##[error]forged" "::error::forged $f" > "$CASE_DIR/$f.out"
+  done
+  shown="$CASE_DIR/shown"
+  (CASE_OK=false; CASE_WHY=("a check"); finish_case a_case) > "$shown"
+  for f in findings_step wait_step access; do
+    check "$f.out is shown" eq "$(grep -cxF -e "      --- $f output" -e "      | $f: find: Parameter format not correct" \
+      -e "      | $f ## [error]forged" -e "      | : :error::forged $f" "$shown")" 4
+  done
+  check "nothing the runner would act on" eq "$(forged_shown "$shown")" 0
+  finish_case a_failed_case_shows_what_its_steps_printed
+}
+
+# access_stubs: GitHub as a runner sees it whose address is on and off the
+# organization's allow list, on a clock that only `sleep` moves. gh, curl and
+# git answer from these files of ACCESS:
+#   refused      "FROM TO" lines: the seconds in which every request is refused
+#   git_refused  the same, for git only
+#   public       there when anyone can read the repository
+#   answer       what a refusal says (default: the allow list)
+#   cost         the seconds a request of gh or curl takes (default: none)
+# Each request goes to ACCESS/calls with its time.
+access_stubs() {
+  ACCESS="$CASE_DIR/access"
+  rm -rf "$ACCESS"
+  mkdir -p "$ACCESS/bin"
+  echo 0 > "$ACCESS/clock"
+  : > "$ACCESS/refused"
+  : > "$ACCESS/git_refused"
+  : > "$ACCESS/calls"
+  echo "The organization has an IP allow list enabled, and this address ##[error]forged is not permitted" > "$ACCESS/answer"
+  cat > "$ACCESS/bin/lib" <<'STUB'
+now=$(< "$ACCESS/clock")
+if [[ "${0##*/}" =~ ^(gh|curl)$ && -s "$ACCESS/cost" ]]; then
+  now=$((now + $(< "$ACCESS/cost")))
+  echo "$now" > "$ACCESS/clock"
+fi
+note() { printf '%s %s\n' "$now" "$*" >> "$ACCESS/calls"; }
+refused() { # refused FILE
+  local from to
+  while read -r from to; do
+    if ((now >= from && now < to)); then return 0; fi
+  done < "$ACCESS/$1"
+  return 1
+}
+STUB
+  cat > "$ACCESS/bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+. "$ACCESS/bin/lib"
+echo "$((now + $1))" > "$ACCESS/clock"
+STUB
+  cat > "$ACCESS/bin/date" <<'STUB'
+#!/usr/bin/env bash
+. "$ACCESS/bin/lib"
+echo "$((1790000000 + now))"
+STUB
+  cat > "$ACCESS/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+. "$ACCESS/bin/lib"
+note gh "$*"
+if refused refused; then echo "gh: $(< "$ACCESS/answer") (HTTP 403)" >&2; exit 1; fi
+if [[ -e "$ACCESS/public" ]]; then echo false; else echo true; fi
+STUB
+  cat > "$ACCESS/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+. "$ACCESS/bin/lib"
+token=no out=/dev/null args="$*"
+while (($# > 0)); do
+  case "$1" in
+    --config) if [[ "$2" == - ]] && grep -qxF 'user = "x-access-token:t0ken-fake"'; then token=yes; fi; shift ;;
+    -o) out="$2"; shift ;;
+  esac
+  shift
+done
+note curl "token=$token" "$args"
+: > "$out"
+if [[ "$token" == no && ! -e "$ACCESS/public" ]]; then printf 401; exit 0; fi
+if refused refused; then cp "$ACCESS/answer" "$out"; printf 403; exit 0; fi
+printf 200
+STUB
+  cat > "$ACCESS/bin/git" <<'STUB'
+#!/usr/bin/env bash
+. "$ACCESS/bin/lib"
+note git "$*"
+if refused refused || refused git_refused; then
+  printf '%s\n' "remote: $(< "$ACCESS/answer")" \
+    "fatal: unable to access 'https://someone:s3cret-fake@github.com/acme/private.git/': The requested URL returned error: 403" >&2
+  exit 128
+fi
+printf '%s\tHEAD\n' 0123456789012345678901234567890123456789
+STUB
+  chmod +x "$ACCESS"/bin/*
+}
+
+# access_wait STEP [VAR=value...]: run the action's step (API or https) as the
+# runner does, its access.out and exit status (ACCESS_RC) kept.
+access_wait() {
+  local step
+  case "$1" in
+    api) step="Wait for API access to be granted if requested" ;;
+    https) step="Wait for https access to the repo be granted if requested" ;;
+  esac
+  shift
+  step_body "$step" > "$CASE_DIR/access.sh"
+  env "${CASE_ENV[@]}" ACCESS="$ACCESS" PATH="$ACCESS/bin:$PATH" GITHUB_ACTION_PATH="$ROOT" ACTION_TOKEN=t0ken-fake \
+    GH_TOKEN=t0ken-fake INPUTS_WAIT_FOR_API=true INPUTS_WAIT_FOR_HTTPS=true WAIT_REPOSITORY=acme/private "$@" \
+    bash "$CASE_DIR/access.sh" > "$CASE_DIR/access.out" 2>&1
+  ACCESS_RC=$?
+  ACCESS_END=$(< "$ACCESS/clock")
+}
+access_requests() { grep -c "^[0-9]* $1 " "$ACCESS/calls"; }
+
+# wait_for_https: a private repository is read as a clone reads it (git
+# ls-remote with the token), and the wait ends once that has held for 30
+# seconds; the token is on no command line and in no output.
+scenario_https_wait_ends_when_a_private_clone_holds() {
+  begin https_wait_ends_when_a_private_clone_holds
+  access_stubs
+  access_wait https
+  check "listed from the start: granted" eq "$ACCESS_RC" 0
+  check "listed from the start: it held 30 seconds" eq "$ACCESS_END" 30
+  check "every attempt reads the repository with git" eq "$(access_requests git)" 4
+  check "git asks for the repository's HEAD" eq "$(grep -c ' git .* ls-remote https://github.com/acme/private.git HEAD$' "$ACCESS/calls")" 4
+  check "one request without the token: can anyone read it" eq "$(grep -c ' curl token=no ' "$ACCESS/calls")" 1
+  check "the token is on no command line" file_lacks "$ACCESS/calls" t0ken-fake
+  check "nor in the output" file_lacks "$CASE_DIR/access.out" t0ken-fake
+
+  access_stubs
+  echo "0 125" > "$ACCESS/refused"
+  access_wait https
+  check "listed after two minutes: granted" eq "$ACCESS_RC" 0
+  check "listed after two minutes: the attempt at 180 s, then 30 seconds" eq "$ACCESS_END" 210
+  check "says how long it took" file_has_text "$CASE_DIR/access.out" "Time taken to grant access: 3 minutes and 30 seconds."
+
+  # The runner's entry leaves the list for a few seconds after it was granted.
+  access_stubs
+  echo "18 22" > "$ACCESS/refused"
+  access_wait https
+  check "refused again: granted in the end" eq "$ACCESS_RC" 0
+  check "refused again at 20 s: 30 seconds from the next answer" eq "$ACCESS_END" 60
+  check "says it was refused again" file_has_text "$CASE_DIR/access.out" "access was granted and is refused again"
+
+  # The refs are served, the read that a clone does next is refused.
+  access_stubs
+  echo "0 125" > "$ACCESS/git_refused"
+  access_wait https
+  check "a refused git: granted in the end" eq "$ACCESS_RC" 0
+  check "a refused git is not access" eq "$ACCESS_END" 210
+  check "git's answer is shown" file_has_text "$CASE_DIR/access.out" "git ls-remote: remote: The organization has an IP allow list enabled"
+  check "without the credential of a URL" file_lacks "$CASE_DIR/access.out" s3cret-fake
+  check "nor a line the runner would act on" eq "$(forged_shown "$CASE_DIR/access.out")" 0
+  finish_case https_wait_ends_when_a_private_clone_holds
+}
+
+# A repository anyone can read proves nothing of the allow list: no 30 seconds
+# for it. Without git (a container that has none) the refs decide.
+scenario_https_wait_of_a_public_repository_or_without_git() {
+  begin https_wait_of_a_public_repository_or_without_git
+  access_stubs
+  touch "$ACCESS/public"
+  access_wait https
+  check "public: granted" eq "$ACCESS_RC" 0
+  check "public: at the first answer" eq "$ACCESS_END/$(access_requests git)" 0/1
+  check "public: says that it proves nothing for a private one" file_has_text "$CASE_DIR/access.out" "Anyone can read acme/private"
+
+  # As where git is not installed: `command -v git` finds none.
+  access_stubs
+  ACCESS_RC=$(
+    # shellcheck disable=SC2329  # the step's script calls it
+    command() { if [[ "$*" == "-v git" ]]; then return 1; fi; builtin command "$@"; }
+    export -f command
+    access_wait https
+    echo "$ACCESS_RC"
+  )
+  ACCESS_END=$(< "$ACCESS/clock")
+  check "no git: granted" eq "$ACCESS_RC" 0
+  check "no git: held 30 seconds" eq "$ACCESS_END/$(access_requests git)" 30/0
+  finish_case https_wait_of_a_public_repository_or_without_git
+}
+
+# The wait ends within its 19 minutes, and says what to do.
+scenario_access_wait_ends_in_time_and_says_why() {
+  begin access_wait_ends_in_time_and_says_why
+  local mode
+  for mode in https api; do
+    access_stubs
+    echo "0 99999" > "$ACCESS/refused"
+    access_wait "$mode"
+    check "$mode: never listed: the step fails" eq "$ACCESS_RC" 1
+    check "$mode: after 19 minutes, 20 attempts" file_has_text "$CASE_DIR/access.out" "was not granted in 19 minutes and 0 seconds, 20 attempts."
+    check "$mode: the clock says so too" eq "$ACCESS_END" 1140
+    check "$mode: the error names the repository and the allow list" file_has "$CASE_DIR/access.out" \
+      "^::error::GitHub refuses this runner's address for acme/private: the organization's IP allow list does not hold it"
+    check "$mode: GitHub's answer is shown, neutralized" file_has_text "$CASE_DIR/access.out" "## [error]forged"
+    check "$mode: no line the runner would act on" eq "$(forged_shown "$CASE_DIR/access.out")" 0
+
+    # Requests take time too: the last attempt is still made at 19 minutes.
+    access_stubs
+    echo 3 > "$ACCESS/cost"
+    echo "0 1139" > "$ACCESS/refused"
+    access_wait "$mode"
+    check "$mode: slow requests, listed at the end: granted" eq "$ACCESS_RC" 0
+    check "$mode: slow requests: soon after 19 minutes" between "$ACCESS_END" 1140 1150
+
+    # Refused on and off, never for 30 seconds without a refusal.
+    access_stubs
+    awk 'BEGIN { for (t = 15; t < 1200; t += 20) print t, t + 10 }' > "$ACCESS/refused"
+    access_wait "$mode" INPUTS_WAIT_FOR_API=true INPUTS_WAIT_FOR_HTTPS="$([[ "$mode" == https ]] && echo true)"
+    check "$mode: on and off: never past 19 minutes" between "$ACCESS_END" 1120 1140
+
+    # Listed at the last moment: not a failure, but said.
+    access_stubs
+    echo "0 1130" > "$ACCESS/refused"
+    access_wait "$mode" INPUTS_WAIT_FOR_HTTPS="$([[ "$mode" == https ]] && echo true)"
+    check "$mode: listed at the end: granted" eq "$ACCESS_RC" 0
+    check "$mode: listed at the end: within the time" eq "$ACCESS_END" 1140
+    check "$mode: listed at the end: a warning" file_has "$CASE_DIR/access.out" "^::warning::.* access to acme/private works, but the time to wait is up"
+  done
+
+  access_stubs
+  echo "0 99999" > "$ACCESS/git_refused"
+  echo "Repository not found." > "$ACCESS/answer"
+  access_wait https
+  check "a token that cannot read it: the step fails" eq "$ACCESS_RC" 1
+  check "a token that cannot read it: the error says so" file_has "$CASE_DIR/access.out" "^::error::The token cannot read acme/private"
+
+  access_stubs
+  access_wait https WAIT_REPOSITORY="--upload-pack=x/y z"
+  check "not a repository name: fails at once" eq "$ACCESS_RC/$ACCESS_END/$(grep -c . "$ACCESS/calls")" 1/0/0
+  finish_case access_wait_ends_in_time_and_says_why
+}
+
+# wait_for_api: the same on the REST API; with wait_for_https too, that wait
+# (the next step) checks that the access holds, not both.
+scenario_api_wait_holds_unless_the_https_wait_follows() {
+  begin api_wait_holds_unless_the_https_wait_follows
+  access_stubs
+  echo "18 22" > "$ACCESS/refused"
+  access_wait api INPUTS_WAIT_FOR_HTTPS=false
+  check "api alone: granted" eq "$ACCESS_RC" 0
+  check "api alone: 30 seconds from the last refusal" eq "$ACCESS_END" 60
+  check "api alone: asks for the repository" file_has_text "$ACCESS/calls" "gh api repos/acme/private "
+
+  access_stubs
+  access_wait api
+  check "https follows: granted" eq "$ACCESS_RC" 0
+  check "https follows: at the first answer" eq "$ACCESS_END/$(access_requests gh)" 0/1
+
+  access_stubs
+  touch "$ACCESS/public"
+  access_wait api INPUTS_WAIT_FOR_HTTPS=false WAIT_REPOSITORY=
+  check "public: at the first answer" eq "$ACCESS_RC/$ACCESS_END" 0/0
+  check "no wait_repository: asks for this run" file_has_text "$ACCESS/calls" "gh api repos/$REPO/actions/runs/$RUN_ID "
+
+  access_stubs
+  access_wait api INPUTS_WAIT_FOR_API=false
+  check "not requested: nothing is asked" eq "$ACCESS_RC/$(grep -c . "$ACCESS/calls")" 0/0
+  finish_case api_wait_holds_unless_the_https_wait_follows
+}
+
 # loud_stub: write the posture stub loud_step runs. It records each call in
 # loud_calls.log.
 loud_stub() {
@@ -4895,6 +5161,11 @@ ALL_SCENARIOS=(
   steps_declare_the_inputs_they_read
   install_state_is_read_by_every_bash
   findings_and_wait_steps_filter_only_the_log
+  a_failed_case_shows_what_its_steps_printed
+  https_wait_ends_when_a_private_clone_holds
+  https_wait_of_a_public_repository_or_without_git
+  access_wait_ends_in_time_and_says_why
+  api_wait_holds_unless_the_https_wait_follows
   every_posture_command_reaches_the_log_through_the_filter
   file_events_step_fails_as_the_cli_does
   named_whitelist_replaced_by_custom_warns

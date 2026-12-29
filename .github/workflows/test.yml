@@ -23,6 +23,7 @@ on:
       - 'action.yml'
       - 'CHANGELOG.md'
       - 'ci/test_checkout_credentials.sh'
+      - 'scripts/wait_for_access.sh'
       - '.github/workflows/test.yml'
       - '.github/workflows/release.yml'
       
@@ -47,10 +48,11 @@ env:
   EDAMAME_ACTION_POSTURE_VERSION: ${{ inputs.posture_version }}
 
 jobs:
-  # The checkout's credential handling (checkout: true), offline against a
-  # local git server, with a customer's ~/.gitconfig in a temporary HOME: an
-  # insteadOf or a pushInsteadOf to a URL with a user part, an ssh rewrite,
-  # a workspace kept across jobs; persist_credentials true and false.
+  # The credential handling of the checkout (checkout: true) and of the wait
+  # for https access (wait_for_https), offline against a local git server,
+  # with a customer's ~/.gitconfig in a temporary HOME: an insteadOf or a
+  # pushInsteadOf to a URL with a user part, an ssh rewrite, a workspace kept
+  # across jobs; persist_credentials true and false.
   checkout-credentials:
     name: Checkout credentials (offline, ${{ matrix.runs-on }})
     timeout-minutes: 10

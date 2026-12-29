@@ -12,11 +12,46 @@ README "Pinning" section.
 
 ## [Unreleased]
 
+### Added
+
+- `agent_kill_switch_policy` and `agent_kill_switch_attacks` (`off` | `warn` |
+  `enforce`, default empty): the agent kill switch of EDAMAME Posture 2.4.1
+  and later. The daemon stops an AI agent's own processes when the
+  organization's AI policy fails on the device and a cause names the agent
+  (the policy trigger), or when a confirmed Critical attack pattern finding
+  is attributed to the agent (the attacks trigger); with `warn` it only
+  reports what it would stop. Both are off by default: an input left empty
+  passes no option, and the daemon keeps the setting it has stored. The kill
+  switch is in force only while the attack pattern detector
+  (`attack_pattern_detection: true`) or the AI Assistant runs. Where
+  `cancel_on_violation` cancels the workflow run, the kill switch stops the
+  agent and the job continues; the two can be combined. The action passes
+  `--agent-kill-switch-policy` and `--agent-kill-switch-attacks` to the
+  installer and to the disconnected start. Any other value fails the
+  action's first step, before anything is installed or started, and an
+  EDAMAME Posture older than 2.4.1 fails the setup with an error that says
+  so. The README section "Agent Kill Switch" gives the limits (an agent is
+  stopped a few seconds after it starts, not prevented from starting) and
+  how to read the status (`edamame_posture agent-kill-switch-status`).
+
 ### Fixed
 
 - On a self-hosted Windows runner whose `PATH` lists the Windows tools first,
   the daemon's logs were reported as "No logs found" and not collected
   (`display_logs`): the action ran Windows' `find.exe`.
+- In an organization with an IP allow list, a clone of a private repository
+  could be refused ("The repository owner has an IP allow list enabled")
+  seconds after `wait_for_api` and `wait_for_https` had passed: a runner's
+  entry can leave the list and come back a few seconds later. The wait now
+  ends when the access has held for 30 seconds without a refusal, within the
+  same limit of about 19 minutes per input, and `wait_for_https` reads the
+  repository with `git ls-remote` and the token, as a clone does. A repository
+  anyone can read still ends the wait at the first answer.
+- A wait that fails names the repository and says what refused it: the IP
+  allow list, or a token that cannot read the repository. Before, it showed
+  the last answer or status code only.
+- `wait_for_https` asks the server the workflow runs on (`GITHUB_SERVER_URL`),
+  as the checkout does, not github.com on every server.
 
 ## [1.3.0] - 2026-12-27
 
