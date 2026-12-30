@@ -22,7 +22,16 @@ done < <(compgen -e | grep -E '^(EDAMAME_|AUTO_WHITELIST_|AW_)' || true)
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$ROOT/scripts/auto_whitelist.sh"
-BASE_TMP="$(mktemp -d)"
+# The cases' stubs and what they record go under the job's own temp folder
+# when there is one (RUNNER_TEMP), like the other test scripts: a job's files
+# belong there, and a runner that watches the system temp folder is not shown
+# stand-in programs and fake credentials in it. cygpath: on Windows the
+# folder goes on PATH, where a drive letter's colon would split it.
+BASE="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+if command -v cygpath > /dev/null 2>&1; then
+  BASE="$(cygpath -u "$BASE")"
+fi
+BASE_TMP="$(mktemp -d "${BASE%/}/auto_whitelist_logic_test.XXXXXX")"
 trap 'rm -rf "$BASE_TMP"' EXIT
 
 # jq.exe on Windows ends lines with CR LF: strip the CR so values compare
