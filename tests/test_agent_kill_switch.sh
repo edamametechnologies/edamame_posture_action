@@ -115,6 +115,25 @@ script args nope bogus
 check "args, both wrong: exit 1" "$RC" 1
 check "args, both wrong: an error for each" "$(errors)" 2
 
+# quarantine is a mode of edamame_posture 2.4.2 and not one of the action:
+# refused by every command, for both inputs, with an error that says why and
+# what to use, and no option is printed. Other spellings of it are wrong
+# values like the others.
+QUARANTINE_ERROR="does not take quarantine: the action stops an agent (enforce) and never leaves its programs locked on the runner. Use off, warn or enforce."
+for command in check args supported; do
+  script "$command" quarantine "" "the installer"
+  check "$command, policy quarantine: exit 1" "$RC" 1
+  check "$command, policy quarantine: nothing else is printed" "$OUT" ""
+  check "$command, policy quarantine: the error" "$ERR" "::error::agent_kill_switch_policy $QUARANTINE_ERROR"
+  script "$command" warn quarantine "the installer"
+  check "$command, attacks quarantine: exit 1" "$RC" 1
+  check "$command, attacks quarantine: nothing else is printed" "$OUT" ""
+  check "$command, attacks quarantine: the error" "$ERR" "::error::agent_kill_switch_attacks $QUARANTINE_ERROR"
+done
+script args Quarantine ""
+check "args, policy Quarantine: exit 1" "$RC" 1
+has "args, policy Quarantine: a wrong value" "$ERR" "must be off, warn or enforce, in lower case (got 'Quarantine')"
+
 # A value with a line break is printed on one line: it cannot start a
 # workflow command of its own.
 script args "x${NL}::error::forged" ""
@@ -252,16 +271,19 @@ check "the step runs when either input is set" \
 
 step_body "Check the agent kill switch inputs" > "$WORK/check_step.sh"
 check "the first step has a script" "$(grep -cF 'agent_kill_switch.sh" check ' "$WORK/check_step.sh")" 1
-for row in "enforce||0" "|warn|0" "off|enforce|0" "Enforce||1" "|kill|1" "warn|ON|1"; do
+for row in "enforce||0" "|warn|0" "off|enforce|0" "Enforce||1" "|kill|1" "warn|ON|1" "quarantine||1" "enforce|quarantine|1"; do
   IFS='|' read -r policy attacks want <<< "$row"
   as_a_step "$WORK/check_step.sh" IN_AGENT_KILL_SWITCH_POLICY="$policy" IN_AGENT_KILL_SWITCH_ATTACKS="$attacks"
   check "first step, policy '$policy' attacks '$attacks': exit $want" "$STEP_RC" "$want"
   if [[ "$want" == 1 ]]; then
-    has "first step, policy '$policy' attacks '$attacks': the error names the three values" "$STEP_OUT" "must be off, warn or enforce"
+    has "first step, policy '$policy' attacks '$attacks': the error names the three values" "$STEP_OUT" "off, warn or enforce"
   else
     check "first step, policy '$policy' attacks '$attacks': no error" "$(printf '%s\n' "$STEP_OUT" | grep -c '::error::' || true)" 0
   fi
 done
+
+as_a_step "$WORK/check_step.sh" IN_AGENT_KILL_SWITCH_POLICY=quarantine IN_AGENT_KILL_SWITCH_ATTACKS=
+check "first step, quarantine: one error that says why" "$STEP_OUT" "::error::agent_kill_switch_policy $QUARANTINE_ERROR"
 
 # The options reach both commands that install or start the daemon: the
 # installer's arguments (INSTALL_ARGS, read from IN_*), and the disconnected

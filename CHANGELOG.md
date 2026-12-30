@@ -33,6 +33,10 @@ README "Pinning" section.
   so. The README section "Agent Kill Switch" gives the limits (an agent is
   stopped a few seconds after it starts, not prevented from starting) and
   how to read the status (`edamame_posture agent-kill-switch-status`).
+- The two inputs do not take `quarantine`, the mode EDAMAME Posture 2.4.2 adds
+  to its policy trigger: the action's first step refuses it and names the modes
+  to use. A quarantine locks the agent's programs on the machine, and would
+  stay on the runner after the job; `enforce` stops the agent.
 
 ### Fixed
 

@@ -19,6 +19,11 @@
 # Every command first checks the two modes. Exit 1, with a ::error:: line on
 # standard error: a mode other than off, warn or enforce, or (supported) an
 # option WHAT does not have. Exit 2: the script was called wrongly.
+#
+# quarantine (a mode of the policy trigger of edamame_posture 2.4.2 and
+# later) is no mode of the action, and is refused with an error of its own:
+# it locks the agent's programs on the machine, and the lock would stay
+# after the job on a runner that is used again.
 
 set -euo pipefail
 
@@ -42,6 +47,10 @@ usage() {
 check_mode() {
   case "$2" in
     "" | off | warn | enforce) ;;
+    quarantine)
+      error "$1 does not take quarantine: the action stops an agent (enforce) and never leaves its programs locked on the runner. Use off, warn or enforce."
+      return 1
+      ;;
     *)
       error "$1 must be off, warn or enforce, in lower case (got '$(one_line "$2")')"
       return 1

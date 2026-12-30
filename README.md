@@ -727,7 +727,7 @@ This GitHub Action provides multiple automation capabilities that can be combine
 
 **In force only while agentic protection is on**: the kill switch acts while the attack pattern detector runs (`attack_pattern_detection: true`) or the AI Assistant does (`agentic_mode: auto` or `analyze`). With neither, the modes are stored and nothing is stopped: the status then reads `inactive`, `protection is off`. The policy trigger also needs the connected mode, because the AI policy verdict comes from EDAMAME Hub: with `disconnected_mode: true` its status reads `cannot_tell` and no agent is blocked.
 
-Set the inputs on the call that installs and starts EDAMAME Posture (the setup call of the job); the later calls of the job (policy checks, dumps, stop) do not change the setting. A value other than `off`, `warn` or `enforce` fails the action's first step, before anything is installed or started. With an edamame_posture older than 2.4.1 the setup fails with an error that says so, rather than start without the kill switch you asked for.
+Set the inputs on the call that installs and starts EDAMAME Posture (the setup call of the job); the later calls of the job (policy checks, dumps, stop) do not change the setting. A value other than `off`, `warn` or `enforce` fails the action's first step, before anything is installed or started. That includes `quarantine`, which the command line of edamame_posture 2.4.2 and later takes for the policy trigger: it locks the agent's programs on the machine, and the lock would stay on the runner after the job. With an edamame_posture older than 2.4.1 the setup fails with an error that says so, rather than start without the kill switch you asked for.
 
 **How it differs from `cancel_on_violation`**:
 
