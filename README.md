@@ -1465,7 +1465,7 @@ Machine learning-based anomaly detection complements whitelist enforcement:
 
 The auto-whitelist learns the egress endpoints of a runner pool across workflow runs, then enforces them: once the whitelist has settled, a job that contacts an endpoint outside it fails, and that endpoint is **not** learned.
 
-> **Important**: Auto-whitelist reads and writes GitHub artifacts. In an organization with an IP allow list, use connected mode with `wait_for_api: true` so EDAMAME Hub allows the runner first. A disconnected daemon cannot, and the job then fails rather than start a new whitelist. See [Requirements](#requirements-1).
+> **Important**: Auto-whitelist reads and writes GitHub artifacts. In an organization with an IP allow list, use connected mode with `wait_for_api: true` so EDAMAME Hub allows the runner first. A disconnected daemon cannot, and the job then fails rather than start a new whitelist. See [Requirements](#requirements).
 
 ### How Auto-Whitelist Works
 
