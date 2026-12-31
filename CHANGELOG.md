@@ -12,6 +12,8 @@ README "Pinning" section.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-31
+
 ### Added
 
 - `agent_kill_switch_policy` and `agent_kill_switch_attacks` (`off` | `warn` |
